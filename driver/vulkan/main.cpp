@@ -2895,7 +2895,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 const u64 now = now_ms();
                 if (!since) since = now;
                 if (++frames, now >= since + 2000) {
-                    const u64 h = in_size >= sizeof(QueuePresentReq) ? *reinterpret_cast<const u64*>(in) : 0;
+                    const u64 h = in_size >= sizeof(QueuePresentReq)
+                                      ? reinterpret_cast<const QueuePresentReq*>(in)->swapchain
+                                      : 0;
                     auto sw = swapchains.get(h);
                     std::fprintf(stderr, "[vulkan] %.1f frames a second, %s\n", frames * 1000.0 / double(now - since),
                                  sw && sw->direct ? "straight on the screen" : "through memory");
@@ -3121,7 +3123,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             };
 
             // Direct present: the images are Android buffers of the view that shows this window, and the app shows
-            // them straight on the screen (no copy into the shared memory). Only RGBA8 is used this way.
+            // them straight on the screen (no copy into the shared memory). Only the formats ahb_format_for() knows
+            // are used this way.
 #if defined(__ANDROID__)
             std::vector<AHardwareBuffer*> ahbs;
             const u32 ahb_format = ahb_format_for(req.format);

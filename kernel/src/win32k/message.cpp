@@ -267,6 +267,29 @@ u64 client_pfn(Call& c, int index, bool ansi) {
 
 // ---- sending ------------------------------------------------------------------------------
 
+// A window procedure that sends the message it is handling runs the stack out, and the log then says only that a
+// callback failed. The messages that are inside each other are kept, and told once the chain is longer than a
+// program has any business going: the same one over and over is what the circle is.
+struct Nesting {
+    static constexpr u32 kMax = 48;
+    u32 depth = 0;
+    u32 msgs[kMax] = {};
+    void push(u32 msg) {
+        if (depth < kMax) msgs[depth] = msg;
+        ++depth;
+        if (depth != 16 && depth != 32 && depth != kMax) return;
+        std::string chain;
+        for (u32 i = 0; i < std::min(depth, kMax); ++i) {
+            char one[8];
+            std::snprintf(one, sizeof one, " %x", msgs[i]);
+            chain += one;
+        }
+        PN_INFO("[win32k] %u messages inside each other:%s", depth, chain.c_str());
+    }
+    void pop() { --depth; }
+};
+constinit thread_local Nesting t_nesting;
+
 static u64 call_window(Call& c, Window* w, u32 msg, u64 wp, u64 lp);
 
 // Runs a window's procedure on the calling thread, which owns it.
@@ -311,9 +334,9 @@ u64 call_client_proc(Call& c, Window* w, u64 proc, bool ansi, u32 msg, u64 wp, u
     if (!nt_success(s)) {
         const u64 sb = c.th && c.th->teb ? *gp<u64>(c.th->teb + 0x08) : 0;  // TEB StackBase
         const u64 sl = c.th && c.th->teb ? *gp<u64>(c.th->teb + 0x10) : 0;  // TEB StackLimit
-        PN_INFO("[win32k] message %x: callback %llx failed (0x%x) hwnd=%llx sp=%llx stack=%llx..%llx", msg,
-                (unsigned long long)proc, s, (unsigned long long)hwnd, (unsigned long long)c.sp(),
-                (unsigned long long)sl, (unsigned long long)sb);
+        PN_INFO("[win32k] message %x: callback %llx failed (0x%x) hwnd=%llx thread=%u deep=%u sp=%llx stack=%llx..%llx", msg,
+                (unsigned long long)proc, s, (unsigned long long)hwnd, c.th ? c.th->tid : 0, t_nesting.depth,
+                (unsigned long long)c.sp(), (unsigned long long)sl, (unsigned long long)sb);
     }
     u64 r = 0;
     if (out.size() >= 8) std::memcpy(&r, out.data(), 8);
@@ -551,7 +574,16 @@ static void watch_notify(Window* w, u32 msg, u64 lp) {
     d.ev.notify_all();
 }
 
+static u64 send_message_in(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms, bool* ok, bool unless_hung);
+
 u64 send_message(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms, bool* ok, bool unless_hung) {
+    t_nesting.push(msg);
+    const u64 r = send_message_in(c, w, msg, wp, lp, timeout_ms, ok, unless_hung);
+    t_nesting.pop();
+    return r;
+}
+
+static u64 send_message_in(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms, bool* ok, bool unless_hung) {
     if (ok) *ok = false;
     if (!w || w->dead) return 0;
     if (msg == 0x4A /*WM_COPYDATA*/ && on_desktop()) watch_tray(w, msg, lp), watch_notify(w, msg, lp);

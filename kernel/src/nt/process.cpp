@@ -801,6 +801,11 @@ NTSYS(NtRaiseException) {
             logf("[exception] unhandled exception %08x at %llx, terminating", rec.ExceptionCode,
                  (unsigned long long)pc);
         }
+        if (rec.ExceptionCode == st::STACK_OVERFLOW && t_self && t_self->teb) {
+            // Which thread ran out, and how much stack it had: the main thread or a worker says a lot.
+            logf("[exception]   thread %u ran out of stack, which was %llx..%llx", t_self->tid,
+                 (unsigned long long)*gp<u64>(t_self->teb + 0x10), (unsigned long long)*gp<u64>(t_self->teb + 0x08));
+        }
         if (rec.ExceptionCode == st::ACCESS_VIOLATION && rec.NumberParameters >= 2) {
             const u64 kind = rec.ExceptionInformation[0];
             logf("[exception]   fault: %s %llx",

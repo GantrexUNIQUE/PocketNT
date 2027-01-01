@@ -24,3 +24,6 @@ build-apk/
 *.jks
 *.keystore
 *.p12
+/PocketNT-all.zip
+/PocketNT-*.txt
+/driver/turnip/*.so

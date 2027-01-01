@@ -1460,7 +1460,7 @@ abstract class PanelActivity extends Activity implements Link.Listener {
 
     private void matchKeysButton() {
         if (keysButton == null) return;
-        keysButton.setText(keysWanted ? "\u2713 " + getString(R.string.bar_keys) : getString(R.string.bar_keys));
+        keysButton.setText(keysWanted ? "\u2713 " + getString(R.string.bar_keys_row) : getString(R.string.bar_keys_row));
     }
 
     /** Puts the row of PC keys away, also when the setting still asked for it. True when the row was there. */
@@ -1515,7 +1515,7 @@ abstract class PanelActivity extends Activity implements Link.Listener {
 
     protected void addKeysButton() {
         keysWanted = getSharedPreferences("app", MODE_PRIVATE).getBoolean("keys row", false);
-        keysButton = barButton(R.string.bar_keys, R.drawable.ic_menu_keys, this::toggleKeysRow);
+        keysButton = barButton(R.string.bar_keys_row, R.drawable.ic_menu_keys, this::toggleKeysRow);
         matchKeysButton();
     }
 

@@ -29,3 +29,6 @@ build-apk/
 /driver/turnip/*.so
 .openhands/
 __pycache__/
+
+# Built apps, which are put with a release
+/*.apk

@@ -399,7 +399,7 @@
     <string name="external_pad_gestures">Tap to click\nHold, then slide to drag\nTwo fingers to scroll\nTap with two fingers\nto right-click</string>
     <string name="external_controls">Control Windows from this phone</string>
     <string name="bar_android_keyboard">Android keyboard</string>
-    <string name="bar_keys">Row of PC keys</string>
+    <string name="bar_keys_row">Row of PC keys</string>
     <string name="bar_hud">CPU, GPU and FPS counters</string>
     <string name="hud_color">Colour</string>
     <string name="hud_position">Where</string>

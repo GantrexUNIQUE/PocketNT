@@ -192,7 +192,7 @@
     <string name="display_apply">Applica</string>
     <string name="display_restart_about">La nuova scala verrà applicata al riavvio di Windows.</string>
     <string name="bar_mouse">Mouse</string>
-    <string name="bar_keys">Tastiera fisica solo per Windows</string>
+    <string name="bar_keys_row">Tastiera fisica solo per Windows</string>
     <string name="capture_off">Il mouse è di nuovo condiviso con Android.</string>
     <string name="bar_own_window">Finestra separata</string>
     <string name="bar_shortcut">Aggiungi a schermata Home</string>

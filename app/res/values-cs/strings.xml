@@ -493,4 +493,5 @@
     <string name="driver_auto_about">Bundled Turnip if this app has one, otherwise the phone\\\'s driver</string>
     <string name="gl_driver_off_about">The phone\\\'s OpenGL, as before</string>
     <string name="gl_driver_freedreno_about">The Freedreno zip inside this app: Mesa\\\'s OpenGL</string>
+    <string name="bar_keys_row">Row of PC keys</string>
 </resources>

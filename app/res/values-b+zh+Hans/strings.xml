@@ -379,7 +379,7 @@
     <string name="external_pad_gestures">轻点单击\n长按后滑动拖移\n双指滑动滚屏\n双指轻点右击</string>
     <string name="external_controls">手机控制</string>
     <string name="bar_android_keyboard">Android 键盘</string>
-    <string name="bar_keys">PC 按键栏</string>
+    <string name="bar_keys_row">PC 按键栏</string>
     <string name="bar_hud">CPU、GPU 和 FPS 计数器</string>
     <string name="help_hud_on">显示 CPU、GPU 和 FPS 计数器</string>
     <string name="help_hud_off">隐藏 CPU、GPU 和 FPS 计数器</string>

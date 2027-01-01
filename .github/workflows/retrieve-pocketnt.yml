@@ -1,0 +1,28 @@
+name: Retrieve PocketNT source archive
+on:
+  push:
+    branches:
+      - work/retrieve-pocketnt-archive
+    paths:
+      - .github/workflows/retrieve-pocketnt.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and stage archive
+        run: |
+          test -s PocketNT-all.zip
+          sha256sum PocketNT-all.zip | tee archive.sha256
+          unzip -t PocketNT-all.zip
+          mkdir -p transfer
+          cp PocketNT-all.zip archive.sha256 transfer/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pocketnt-source-transfer
+          path: transfer/
+          if-no-files-found: error
+          retention-days: 2

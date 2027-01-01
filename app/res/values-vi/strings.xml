@@ -111,7 +111,7 @@
     <string name="display_landscape">Ngang</string>
     <string name="display_upright">Dọc</string>
     <string name="display_turn">Theo hướng cầm điện thoại</string>
-    <string name="display_clear">Tránh vùng camera và thanh cử chỉ</string>
+    <string name="display_clear">Tránh vùng camera</string>
     <string name="display_gpu">Direct3D 11 được vẽ bằng GPU của điện thoại: %1$s</string>
     <string name="display_no_gpu">Direct3D được vẽ bằng bộ xử lý, không dùng GPU của điện thoại</string>
     <string name="display_shape">Tỷ lệ khung hình của màn hình nền</string>

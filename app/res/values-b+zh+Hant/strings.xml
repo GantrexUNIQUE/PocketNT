@@ -111,7 +111,7 @@
     <string name="display_landscape">橫向</string>
     <string name="display_upright">直向</string>
     <string name="display_turn">隨手機旋轉</string>
-    <string name="display_clear">避開相機和手勢列</string>
+    <string name="display_clear">避開相機</string>
     <string name="display_gpu">Direct3D 11 由手機的 GPU 繪製：%1$s</string>
     <string name="display_no_gpu">Direct3D 由處理器繪製，不使用手機的 GPU</string>
     <string name="display_shape">桌面比例</string>

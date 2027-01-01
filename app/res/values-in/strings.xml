@@ -112,7 +112,7 @@
     <string name="display_landscape">Lanskap</string>
     <string name="display_upright">Potret</string>
     <string name="display_turn">Mengikuti posisi ponsel</string>
-    <string name="display_clear">Jangan tutupi kamera dan bilah gestur</string>
+    <string name="display_clear">Jangan tutupi kamera</string>
     <string name="display_gpu">Direct3D 11 digambar oleh GPU ponsel: %1$s</string>
     <string name="display_no_gpu">Direct3D digambar oleh prosesor, tanpa GPU ponsel</string>
     <string name="display_shape">Bentuk desktop</string>

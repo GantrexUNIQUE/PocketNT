@@ -129,7 +129,7 @@
     <string name="display_landscape">Yatay</string>
     <string name="display_upright">Dikey</string>
     <string name="display_turn">Telefonun tutuluşuna göre</string>
-    <string name="display_clear">Kamera ve hareket çubuğundan uzak tut</string>
+    <string name="display_clear">Kameradan uzak tut</string>
     <string name="display_gpu">Direct3D 11 telefonun GPU\'su ile çiziliyor: %1$s</string>
     <string name="display_no_gpu">Direct3D, telefonun GPU\'su olmadan işlemciyle çiziliyor</string>
     <string name="display_shape">Masaüstünün en boy oranı</string>

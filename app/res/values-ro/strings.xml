@@ -111,7 +111,7 @@
     <string name="display_landscape">Peisaj</string>
     <string name="display_upright">Portret</string>
     <string name="display_turn">După poziția telefonului</string>
-    <string name="display_clear">Lasă libere camera și bara de gesturi</string>
+    <string name="display_clear">Lasă liberă camera</string>
     <string name="display_gpu">Direct3D 11 este desenat de GPU-ul telefonului: %1$s</string>
     <string name="display_no_gpu">Direct3D este desenat de procesor, fără GPU-ul telefonului</string>
     <string name="display_shape">Forma desktopului</string>

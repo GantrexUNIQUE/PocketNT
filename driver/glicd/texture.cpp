@@ -289,10 +289,13 @@ void upload(Context& c, Device& dev, Texture& t, int level, int x, int y, int z,
     size_t row, image;
     const u_char* from = c.pixels(c.unpack, GL_PIXEL_UNPACK_BUFFER, data, w, h, d, bytes, &row, &image);
     if (!from || !w || !h || !d) return;
-    if (t.f->depth()) return say("[pntgl] depths from memory are not there yet");
     if (t.f->block) return say("[pntgl] pictures are not compressed here"), c.fail(GL_INVALID_OPERATION);
     const Pixels as{t.f->format, t.f->type};
     const bool plain = format == as.format && (type == as.type || (type == GL_UNSIGNED_INT_8_8_8_8_REV && as.type == GL_UNSIGNED_BYTE)) && (t.f->base == as.format || t.f->base == GL_RGBA);
+    // Depths take the numbers as they are, which is how they almost always come; another shape of them is not
+    // changed here, and saying so is better than a texture that stays as it was.
+    if (t.f->depth() && !plain)
+        return say("[pntgl] depths of format %04x type %04x are not there yet", format, type), c.fail(GL_INVALID_OPERATION);
     note("tex upload target %04x level %d %dx%dx%d at %d,%d,%d format %04x type %04x -> %04x %s", t.target, level, w, h, d, x,
          y, z, format, type, t.f->internal, plain ? "plain" : "convert");
     if (plain) return write(dev, t, level, x, y, z, w, h, d, from, row, image);

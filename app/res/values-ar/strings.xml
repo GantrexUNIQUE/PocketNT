@@ -113,7 +113,7 @@
     <string name="display_landscape">أفقي</string>
     <string name="display_upright">عمودي</string>
     <string name="display_turn">حسب وضعية الهاتف</string>
-    <string name="display_clear">ترك مكان الكاميرا وشريط الإيماءات فارغًا</string>
+    <string name="display_clear">ترك مكان الكاميرا فارغًا</string>
     <string name="display_gpu">يرسم معالج رسومات الهاتف Direct3D 11:‏ %1$s</string>
     <string name="display_no_gpu">يرسم المعالج المركزي Direct3D من دون معالج رسومات الهاتف</string>
     <string name="display_shape">أبعاد سطح المكتب</string>

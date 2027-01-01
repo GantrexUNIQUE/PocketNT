@@ -129,7 +129,7 @@
     <string name="display_landscape">Liggend</string>
     <string name="display_upright">Staand</string>
     <string name="display_turn">Zoals de telefoon wordt gehouden</string>
-    <string name="display_clear">Camera en navigatiebalk vrijhouden</string>
+    <string name="display_clear">Camera vrijhouden</string>
     <string name="display_gpu">Direct3D 11 wordt getekend door de GPU van de telefoon: %1$s</string>
     <string name="display_no_gpu">Direct3D wordt getekend door de processor, zonder de GPU van de telefoon</string>
     <string name="display_shape">Verhouding van het bureaublad</string>

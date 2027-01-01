@@ -129,7 +129,7 @@
     <string name="display_landscape">Pahalang</string>
     <string name="display_upright">Patayo</string>
     <string name="display_turn">Ayon sa hawak sa telepono</string>
-    <string name="display_clear">Iwasan ang camera at ang gesture bar</string>
+    <string name="display_clear">Iwasan ang camera</string>
     <string name="display_gpu">GPU ng telepono ang gumuguhit ng Direct3D 11: %1$s</string>
     <string name="display_no_gpu">Processor ang gumuguhit ng Direct3D, nang wala ang GPU ng telepono</string>
     <string name="display_shape">Hugis ng desktop</string>

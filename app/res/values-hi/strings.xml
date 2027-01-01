@@ -129,7 +129,7 @@
     <string name="display_landscape">लैंडस्केप</string>
     <string name="display_upright">पोर्ट्रेट</string>
     <string name="display_turn">फ़ोन की स्थिति के अनुसार</string>
-    <string name="display_clear">कैमरे और जेस्चर बार वाली जगह खाली छोड़ें</string>
+    <string name="display_clear">कैमरे वाली जगह खाली छोड़ें</string>
     <string name="display_gpu">Direct3D 11 को फ़ोन का GPU दिखाता है: %1$s</string>
     <string name="display_no_gpu">Direct3D को प्रोसेसर दिखाता है, फ़ोन के GPU के बिना</string>
     <string name="display_shape">डेस्कटॉप का आकार</string>

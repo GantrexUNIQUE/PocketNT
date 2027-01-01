@@ -129,7 +129,7 @@
     <string name="display_landscape">Querformat</string>
     <string name="display_upright">Hochformat</string>
     <string name="display_turn">Wie das Smartphone gehalten wird</string>
-    <string name="display_clear">Kamera und Gestenleiste frei lassen</string>
+    <string name="display_clear">Kamera frei lassen</string>
     <string name="display_gpu">Direct3D 11 wird von der GPU des Smartphones gezeichnet: %1$s</string>
     <string name="display_no_gpu">Direct3D wird vom Prozessor gezeichnet, ohne die GPU des Smartphones</string>
     <string name="display_shape">Seitenverhältnis des Desktops</string>

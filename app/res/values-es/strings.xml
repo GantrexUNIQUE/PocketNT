@@ -220,7 +220,7 @@
     <string name="display_landscape">Horizontal</string>
     <string name="display_upright">Vertical</string>
     <string name="display_turn">Según la posición del móvil</string>
-    <string name="display_clear">Dejar libres la cámara y la barra de gestos</string>
+    <string name="display_clear">Dejar libre la cámara</string>
     <string name="display_gpu">Direct3D 11 lo dibuja la GPU del móvil: %1$s</string>
     <string name="display_no_gpu">Direct3D lo dibuja el procesador, sin la GPU del móvil</string>
     <string name="bar_mouse">Ratón</string>

@@ -111,7 +111,7 @@
     <string name="display_landscape">แนวนอน</string>
     <string name="display_upright">แนวตั้ง</string>
     <string name="display_turn">ตามแนวการถือโทรศัพท์</string>
-    <string name="display_clear">เว้นที่ให้กล้องและแถบท่าทางสัมผัส</string>
+    <string name="display_clear">เว้นที่ให้กล้อง</string>
     <string name="display_gpu">Direct3D 11 ใช้ GPU ของโทรศัพท์ในการแสดงผล: %1$s</string>
     <string name="display_no_gpu">Direct3D ใช้โปรเซสเซอร์ในการแสดงผล โดยไม่ใช้ GPU ของโทรศัพท์</string>
     <string name="display_shape">สัดส่วนของเดสก์ท็อป</string>

@@ -111,7 +111,7 @@
     <string name="display_landscape">横向き</string>
     <string name="display_upright">縦向き</string>
     <string name="display_turn">スマートフォンの向きに合わせる</string>
-    <string name="display_clear">カメラとジェスチャー バーを避ける</string>
+    <string name="display_clear">カメラを避ける</string>
     <string name="display_gpu">Direct3D 11 はスマートフォンの GPU で描画されます: %1$s</string>
     <string name="display_no_gpu">Direct3D はスマートフォンの GPU を使わず、プロセッサで描画されます</string>
     <string name="display_shape">デスクトップの縦横比</string>

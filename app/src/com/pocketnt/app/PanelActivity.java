@@ -560,7 +560,7 @@ abstract class PanelActivity extends Activity implements Link.Listener {
         return (int) Math.max(0, Math.ceil(r - Math.sqrt(r * r - up * up) - beside - 12 * unit));
     }
 
-    // ---- The camera and Android's gesture bar ----
+    // ---- The camera ----
 
     private Insets clear = Insets.NONE;  // what the panel leaves free, if the user wants so
     private int beside;                  // and what it leaves free at the left and the right for another reason
@@ -571,9 +571,9 @@ abstract class PanelActivity extends Activity implements Link.Listener {
 
     protected void keepClear(WindowInsets in) {
         boolean wide = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
-        if (in == null || !staysClear()) clear = Insets.NONE;
-        else if (wide) clear = Older.landscapeEdges(in, dp(16), dp(28));
-        else clear = Insets.max(Older.camera(in), Insets.of(0, 0, 0, Older.navigation(in)));
+        // Only the camera stands in front of the picture. Android's bars lie over it and are see-through, so the shade
+        // and the row of gestures take no band of their own: the desktop goes under both, to the edges.
+        clear = in == null || !staysClear() ? Insets.NONE : Older.camera(in);
         sideCamera = wide && in != null ? Older.camera(in) : Insets.NONE;
         placeShortcuts(sideCamera);
         placePanel(beside);

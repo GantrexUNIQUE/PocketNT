@@ -129,7 +129,7 @@
     <string name="display_landscape">আড়াআড়ি</string>
     <string name="display_upright">লম্বালম্বি</string>
     <string name="display_turn">ফোন যেভাবে ধরা হয়</string>
-    <string name="display_clear">ক্যামেরা ও জেসচার বারের জায়গা ফাঁকা রাখুন</string>
+    <string name="display_clear">ক্যামেরার জায়গা ফাঁকা রাখুন</string>
     <string name="display_gpu">Direct3D 11 আঁকছে ফোনের GPU: %1$s</string>
     <string name="display_no_gpu">Direct3D আঁকছে প্রসেসর, ফোনের GPU ছাড়া</string>
     <string name="display_shape">ডেস্কটপের আকৃতি</string>

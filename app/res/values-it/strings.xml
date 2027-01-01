@@ -179,7 +179,7 @@
     <string name="display_landscape">Orizzontale</string>
     <string name="display_upright">Verticale</string>
     <string name="display_turn">Come si tiene il telefono</string>
-    <string name="display_clear">Lascia libere la fotocamera e la barra dei gesti</string>
+    <string name="display_clear">Lascia libera la fotocamera</string>
     <string name="display_gpu">Direct3D 11 è disegnato dalla GPU del telefono: %1$s</string>
     <string name="display_no_gpu">Direct3D è disegnato dal processore, senza la GPU del telefono</string>
     <string name="display_shape">Proporzioni del desktop</string>

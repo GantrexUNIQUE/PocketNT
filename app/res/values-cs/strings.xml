@@ -129,7 +129,7 @@
     <string name="display_landscape">Na šířku</string>
     <string name="display_upright">Na výšku</string>
     <string name="display_turn">Podle natočení telefonu</string>
-    <string name="display_clear">Vynechat místo u fotoaparátu a lišty gest</string>
+    <string name="display_clear">Vynechat místo u fotoaparátu</string>
     <string name="display_gpu">Direct3D 11 vykresluje GPU telefonu: %1$s</string>
     <string name="display_no_gpu">Direct3D vykresluje procesor, bez GPU telefonu</string>
     <string name="display_shape">Poměr stran plochy</string>

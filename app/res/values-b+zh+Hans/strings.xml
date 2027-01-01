@@ -126,7 +126,7 @@
     <string name="display_upright">竖屏</string>
     <string name="display_turn">随手机旋转</string>
     <string name="bar_home_key">Windows 键</string>
-    <string name="display_clear">避开摄像头、圆角和手势条</string>
+    <string name="display_clear">避开摄像头</string>
     <string name="display_gpu">Direct3D 11 由手机 GPU 绘制：%1$s</string>
     <string name="display_no_gpu">Direct3D 由处理器绘制，没有用手机 GPU</string>
     <string name="display_shape">桌面比例</string>

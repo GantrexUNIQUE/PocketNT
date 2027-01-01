@@ -129,7 +129,7 @@
     <string name="display_landscape">Landskap</string>
     <string name="display_upright">Potret</string>
     <string name="display_turn">Mengikut kedudukan telefon</string>
-    <string name="display_clear">Elakkan kawasan kamera dan bar gerak isyarat</string>
+    <string name="display_clear">Elakkan kawasan kamera</string>
     <string name="display_gpu">Direct3D 11 dilukis oleh GPU telefon: %1$s</string>
     <string name="display_no_gpu">Direct3D dilukis oleh pemproses, tanpa GPU telefon</string>
     <string name="display_shape">Bentuk desktop</string>

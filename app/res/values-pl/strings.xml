@@ -129,7 +129,7 @@
     <string name="display_landscape">Pozioma</string>
     <string name="display_upright">Pionowa</string>
     <string name="display_turn">Zgodnie z ułożeniem telefonu</string>
-    <string name="display_clear">Omijaj aparat i pasek gestów</string>
+    <string name="display_clear">Omijaj aparat</string>
     <string name="display_gpu">Direct3D 11 obsługuje GPU telefonu: %1$s</string>
     <string name="display_no_gpu">Direct3D obsługuje procesor, bez GPU telefonu</string>
     <string name="display_shape">Proporcje pulpitu</string>

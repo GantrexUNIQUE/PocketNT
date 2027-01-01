@@ -129,7 +129,7 @@
     <string name="display_landscape">Альбомная</string>
     <string name="display_upright">Книжная</string>
     <string name="display_turn">По положению телефона</string>
-    <string name="display_clear">Не занимать область камеры и панели жестов</string>
+    <string name="display_clear">Не занимать область камеры</string>
     <string name="display_gpu">Direct3D 11 обрабатывает GPU телефона: %1$s</string>
     <string name="display_no_gpu">Direct3D обрабатывает процессор, без GPU телефона</string>
     <string name="display_shape">Формат рабочего стола</string>

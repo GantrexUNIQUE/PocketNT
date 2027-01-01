@@ -138,7 +138,7 @@
     <string name="display_upright">Portrait</string>
     <string name="display_turn">As the phone is held</string>
     <string name="bar_home_key">Windows key</string>
-    <string name="display_clear">Keep clear of the camera, rounded corners and gesture bar</string>
+    <string name="display_clear">Keep clear of the camera</string>
     <string name="display_gpu">Direct3D 11 is drawn by the phone\'s GPU: %1$s</string>
     <string name="display_no_gpu">Direct3D is drawn by the processor, without the phone\'s GPU</string>
     <string name="display_shape">Shape of the desktop</string>

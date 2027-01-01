@@ -129,7 +129,7 @@
     <string name="display_landscape">Paysage</string>
     <string name="display_upright">Portrait</string>
     <string name="display_turn">Selon la position du téléphone</string>
-    <string name="display_clear">Laisser libres la caméra et la barre de gestes</string>
+    <string name="display_clear">Laisser libre la caméra</string>
     <string name="display_gpu">Direct3D 11 est dessiné par le GPU du téléphone : %1$s</string>
     <string name="display_no_gpu">Direct3D est dessiné par le processeur, sans le GPU du téléphone</string>
     <string name="display_shape">Format du Bureau</string>

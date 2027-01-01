@@ -8,6 +8,7 @@ import android.app.UiModeManager;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Color;
 import android.graphics.Insets;
 import android.os.Build;
 import android.os.CombinedVibration;
@@ -34,6 +35,12 @@ final class Older {
 
     /** The window reaches below Android's bars. Before its content is set. */
     static void wholeScreen(Window w) {
+        // Android paints the two bars itself, black unless told otherwise, and that is the band that shows where the
+        // shade comes down and where the row of gestures is. See-through, the picture goes under both.
+        w.setStatusBarColor(Color.TRANSPARENT);
+        w.setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= 28) w.setNavigationBarDividerColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= 29) w.setNavigationBarContrastEnforced(false);
         // Beside the camera, too. Without this, Android 11 to 14 leave a black bar there in landscape.
         WindowManager.LayoutParams p = w.getAttributes();
         p.layoutInDisplayCutoutMode = TEN ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -87,29 +94,6 @@ final class Older {
         if (!TEN) return in.getInsets(WindowInsets.Type.ime()).bottom;
         int bottom = in.getSystemWindowInsets().bottom;
         return bottom > in.getStableInsets().bottom ? bottom : 0;
-    }
-
-    /** The height of Android's own bar at the lower edge, whether it shows or not. */
-    static int navigation(WindowInsets in) {
-        return TEN ? in.getStableInsets().bottom : in.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom;
-    }
-
-    /** The navigation bar may be hidden or on either side. Ignore the IME here. */
-    static Insets landscapeEdges(WindowInsets in, int floor, int gestureLimit) {
-        Insets nav = TEN ? in.getStableInsets() : in.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars());
-        Insets gestures = in.getSystemGestureInsets();
-        Insets cut = camera(in);
-        int side = Math.max(Math.max(nav.left, nav.right), Math.max(nav.bottom, floor));
-        side = Math.max(side, Math.min(gestureLimit, Math.max(gestures.left, gestures.right)));
-        side = Math.max(side, Math.max(cut.left, cut.right));
-
-        // In a round corner of radius r, (r - x)^2 + (r - y)^2 must not exceed r^2.
-        // Share the inset between the two axes unless the cutout already covers most of it.
-        double r = corner(in);
-        side = Math.max(side, (int) Math.ceil(r * (1 - Math.sqrt(.5))));
-        double dx = Math.max(0, r - side);
-        int end = (int) Math.ceil(r - Math.sqrt(r * r - dx * dx));
-        return Insets.of(side, Math.max(end, cut.top), side, Math.max(end, Math.max(cut.bottom, nav.bottom)));
     }
 
     /** All that covers the window's sides: bars, camera and keyboard. */

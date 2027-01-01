@@ -159,7 +159,7 @@ final class Report {
             out.write(report);
             if (kernel.crashes().isFile()) {
                 out.write("\n\n======== Programs that ended by a mistake ========\n");
-                copy(new FileInputStream(kernel.crashes()), kernel.crashes().length(), out);
+                copy(new FileInputStream(kernel.crashes()), out);
             }
             for (int i = 0; i < Kernel.LOGS; i++) {
                 if (!kernel.log(i).isFile()) continue;

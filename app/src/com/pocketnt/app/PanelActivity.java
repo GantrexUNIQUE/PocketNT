@@ -65,7 +65,7 @@ abstract class PanelActivity extends Activity implements Link.Listener {
     private KeyRow keys;
     private PcKeyboard pcKeys;
     private MenuButton menuButton;
-    private TextView keysButton, hudButton;
+    private TextView keysWindowsButton, hudButton;
     private boolean keysWanted, pcKeyboardShown;
     private boolean keysClosed;  // put away with its x, also while Android's keyboard is up
     private int imeHeight;
@@ -300,8 +300,8 @@ abstract class PanelActivity extends Activity implements Link.Listener {
         if (captureButton == null) return;
         final boolean keys = getSharedPreferences("app", MODE_PRIVATE).getBoolean("keys_windows", false);
         panel.keysForWindows(keys);
-        keysButton.setVisibility(PanelView.hasKeyboard() ? View.VISIBLE : View.GONE);
-        keysButton.setText(keys ? "\u2713 " + getString(R.string.bar_keys) : getString(R.string.bar_keys));
+        keysWindowsButton.setVisibility(PanelView.hasKeyboard() ? View.VISIBLE : View.GONE);
+        keysWindowsButton.setText(keys ? "\u2713 " + getString(R.string.bar_keys) : getString(R.string.bar_keys));
         captureButton.setText(wantsCapture() ? "\u2713 " + getString(R.string.bar_capture_mouse) : getString(R.string.bar_capture_mouse));
     }
 
@@ -339,7 +339,7 @@ abstract class PanelActivity extends Activity implements Link.Listener {
             matchCapture();
             Toast.makeText(this, on ? R.string.mouse_capture_on : R.string.capture_off, Toast.LENGTH_LONG).show();
         });
-        keysButton = barButton(R.string.bar_keys, R.drawable.ic_menu_keyboard, () -> {
+        keysWindowsButton = barButton(R.string.bar_keys, R.drawable.ic_menu_keyboard, () -> {
             final var settings = getSharedPreferences("app", MODE_PRIVATE);
             settings.edit().putBoolean("keys_windows", !settings.getBoolean("keys_windows", false)).apply();
             matchCapture();

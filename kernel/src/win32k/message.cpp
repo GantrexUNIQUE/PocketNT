@@ -277,7 +277,38 @@ static u64 call_window(Call& c, Window* w, u32 msg, u64 wp, u64 lp) {
     return call_client_proc(c, w, proc, (w->f<u8>(wnd::state + 2) & 8) != 0, msg, wp, lp);
 }
 
+// A client window procedure may re-enter the same WM_ERASEBKGND through
+// user32's default-processing path. Let the outer dispatch run the application
+// procedure once; for an identical recursive erase, use the server's bounded
+// default implementation instead of recursing into the same client callback.
+namespace {
+struct ClientCallbackFrame {
+    u64 hwnd;
+    u64 proc;
+    u32 msg;
+};
+thread_local std::vector<ClientCallbackFrame> g_client_callback_frames;
+
+struct ClientCallbackScope {
+    explicit ClientCallbackScope(ClientCallbackFrame frame) { g_client_callback_frames.push_back(frame); }
+    ~ClientCallbackScope() { g_client_callback_frames.pop_back(); }
+    ClientCallbackScope(const ClientCallbackScope&) = delete;
+};
+}  // namespace
+
 u64 call_client_proc(Call& c, Window* w, u64 proc, bool ansi, u32 msg, u64 wp, u64 lp) {
+    if (msg == 0x0014 /* WM_ERASEBKGND */) {
+        const bool recursive = std::any_of(g_client_callback_frames.begin(), g_client_callback_frames.end(),
+            [&](const ClientCallbackFrame& frame) {
+                return frame.hwnd == w->hwnd && frame.proc == proc && frame.msg == msg;
+            });
+        if (recursive) {
+            PN_INFO("[win32k] recursive WM_ERASEBKGND suppressed hwnd=%llx proc=%llx depth=%zu; using server default",
+                    (unsigned long long)w->hwnd, (unsigned long long)proc, g_client_callback_frames.size());
+            return def_window_proc(c, w, msg, wp, lp, ansi);
+        }
+    }
+    ClientCallbackScope callback_scope({w->hwnd, proc, msg});
     u64 pfn = client_pfn(c, PFN_DispatchMessage, ansi);
     const Narrow narrow(msg, wp, lp);
     struct {

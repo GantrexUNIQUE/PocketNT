@@ -18,6 +18,8 @@ HANDLE file = INVALID_HANDLE_VALUE;
 bool tried = false;
 int verbose = -1;
 int notes = 0;
+thread_local const char* ring[32] = {};
+thread_local unsigned ring_at = 0;
 constexpr int kMaxNotes = 8000;
 
 void make_dir(const WCHAR* dir) {
@@ -113,6 +115,23 @@ void say(const char* f, ...) {
     append(line);
     OutputDebugStringA(b);
     tell_kernel(b);
+}
+
+void calls(const char* name) { ring[ring_at++ & 31] = name; }
+
+void dump_calls() {
+    static int dumps = 0;
+    if (dumps >= 8) return;  // a program that keeps going wrong says it once per kind of wrong
+    ++dumps;
+    char line[740];
+    size_t at = 0;
+    at += snprintf(line + at, sizeof line - at, "%lu [pntgl] the last calls:", (unsigned long)GetTickCount());
+    for (unsigned i = 0; i < 16 && at < sizeof line - 40; ++i) {
+        const char* f = ring[(ring_at + 16 + i) & 31];
+        if (f) at += snprintf(line + at, sizeof line - at, " %s", f);
+    }
+    snprintf(line + at, sizeof line - at, "\r\n");
+    append(line);
 }
 
 void note(const char* f, ...) {

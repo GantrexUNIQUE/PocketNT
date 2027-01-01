@@ -23,6 +23,8 @@ namespace gl {
 
 void say(const char* f, ...);
 void note(const char* f, ...);  // details, only with POCKETNT_GL_LOG=1
+void calls(const char* name);  // the last functions asked for, kept in memory for when one goes wrong
+void dump_calls();             // and written out then, so that a program that dies at once still tells the story
 
 template <typename T>
 class Com {  // holds one reference
@@ -422,6 +424,6 @@ struct Listed<F> {
         F(a...);
     }
 };
-#define NEED(c) Context* const c = current(); if (!c) return
+#define NEED(c) ::gl::calls(__func__); Context* const c = current(); if (!c) return
 
 }  // namespace gl

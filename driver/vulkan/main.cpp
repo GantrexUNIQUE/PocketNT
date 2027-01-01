@@ -499,10 +499,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
 #else
         api_version = VK_API_VERSION_1_0;
         instance_exts.clear();
-        if (auto enum_ver = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
-                pnt_vk_gipa(nullptr, "vkEnumerateInstanceVersion"))) {
-            if (enum_ver(&api_version) != VK_SUCCESS) api_version = VK_API_VERSION_1_0;
-        }
+        if (vkEnumerateInstanceVersion(&api_version) != VK_SUCCESS) api_version = VK_API_VERSION_1_0;
         u32 ext_count = 0;
         if (vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, nullptr) == VK_SUCCESS && ext_count) {
             instance_exts.resize(ext_count);
@@ -544,12 +541,18 @@ struct VulkanDaemon final : ControlHandler, Backend {
         devs.resize(dev_count);
 #endif
 
+#ifdef __ANDROID__
         auto p_ext_buf_props = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
             pnt_vk_gipa(instance, "vkGetPhysicalDeviceExternalBufferProperties"));
         auto p_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
             pnt_vk_gipa(instance, "vkGetPhysicalDeviceFeatures2"));
         auto p_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
             pnt_vk_gipa(instance, "vkGetPhysicalDeviceProperties2"));
+#else
+        PFN_vkGetPhysicalDeviceExternalBufferProperties p_ext_buf_props = vkGetPhysicalDeviceExternalBufferProperties;
+        PFN_vkGetPhysicalDeviceFeatures2 p_features2 = vkGetPhysicalDeviceFeatures2;
+        PFN_vkGetPhysicalDeviceProperties2 p_props2 = vkGetPhysicalDeviceProperties2;
+#endif
 
         for (VkPhysicalDevice pd : devs) {
             auto st = std::make_shared<PhysicalDeviceState>();
@@ -589,7 +592,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
             st->has_ext_external_memory = has_ext(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
             st->has_ext_external_memory_fd = has_ext(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
             st->has_ext_external_memory_dma_buf = has_ext(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+#ifdef __ANDROID__
             st->has_ext_android_ahb = has_ext(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+#endif
             if (st->has_ext_external_memory && st->has_ext_external_memory_fd) {
                 const VkExternalMemoryHandleTypeFlagBits candidates[] = {
                     st->has_ext_external_memory_dma_buf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
@@ -1327,11 +1332,13 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 std::fprintf(stderr, "[vk] CreateDeviceEx: ok, %zu exts, features=%d\n", enabled_exts.size(), req.has_features ? 1 : 0);
                 std::fflush(stderr);
             }
+#ifdef __ANDROID__
             if (!pnt_vk_load_device(dev)) {
                 std::fprintf(stderr, "[vk] CreateDeviceEx: load_device failed\n");
                 vkDestroyDevice(dev, nullptr);
                 return -1;
             }
+#endif
             auto st = std::make_shared<LogicalDeviceState>();
             st->device = dev;
             st->queue_family = qfam;

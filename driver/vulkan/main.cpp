@@ -1546,6 +1546,11 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 r = vkCreatePipelineCache(dev->device, &pci, nullptr, &cache);
             }
             if (r != VK_SUCCESS || cache == VK_NULL_HANDLE) return -1;
+            if (initial.empty())
+                std::fprintf(stderr, "[vulkan] pipeline cache: made empty\n");
+            else
+                std::fprintf(stderr, "[vulkan] pipeline cache: made with %zu bytes the program saved\n", initial.size());
+            std::fflush(stderr);
             auto& st = pipeline_caches[req.cache];
             st = PipelineCacheState{};
             st.device = req.device;
@@ -1580,6 +1585,13 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 }
             }
             if (ask_size) {
+                static int told = 0;
+                if (told < 8 || told % 20 == 0) {
+                    std::fprintf(stderr, "[vulkan] pipeline cache: %zu bytes to save (asked %d times)\n",
+                                 st.bytes.size(), told + 1);
+                    std::fflush(stderr);
+                }
+                ++told;
                 const u64 size = st.bytes.size();
                 out.resize(sizeof(size));
                 std::memcpy(out.data(), &size, sizeof(size));
@@ -3283,8 +3295,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
                     return -1;
                 }
                 {
-                    std::fprintf(stderr, "[vulkan] swapchain %llu: %ux%u, %zu Android buffers (direct present)\n",
-                                 static_cast<unsigned long long>(h), sw->width, sw->height, sw->image_handles.size());
+                    std::fprintf(stderr, "[vulkan] swapchain %llu: %ux%u, %zu Android buffers (direct present)%s\n",
+                                 static_cast<unsigned long long>(h), sw->width, sw->height, sw->image_handles.size(),
+                                 sw->mailbox ? ", mailbox: shown as soon as it is drawn" : "");
                     std::fflush(stderr);
                 }
                 CreateSwapchainExReply rep{h, 0, 0};

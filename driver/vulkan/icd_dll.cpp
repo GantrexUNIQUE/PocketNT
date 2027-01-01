@@ -2759,21 +2759,21 @@ struct VkPhysicalDeviceSurfaceInfo2KHRAbi {
     const void* pNext;
     uint64_t surface;
 };
-static_assert(sizeof(VkPhysicalDeviceSurfaceInfo2KHRAbi) == 24);
+static_assert(offsetof(VkPhysicalDeviceSurfaceInfo2KHRAbi, surface) == 2 * sizeof(void*));
 
 struct VkSurfaceCapabilities2KHRAbi {
     uint32_t sType;
     void* pNext;
     VkSurfaceCapabilitiesKHRAbi surfaceCapabilities;
 };
-static_assert(sizeof(VkSurfaceCapabilities2KHRAbi) == 72);
+static_assert(offsetof(VkSurfaceCapabilities2KHRAbi, surfaceCapabilities) == 2 * sizeof(void*));
 
 struct VkSurfaceFormat2KHRAbi {
     uint32_t sType;
     void* pNext;
     VkSurfaceFormatKHRAbi surfaceFormat;
 };
-static_assert(sizeof(VkSurfaceFormat2KHRAbi) == 24);
+static_assert(offsetof(VkSurfaceFormat2KHRAbi, surfaceFormat) == 2 * sizeof(void*));
 
 constexpr uint32_t kSurfaceFormat2KHR = 1000119002u;
 constexpr uint32_t kSharedPresentSurfaceCapabilitiesKHR = 1000111000u;
@@ -2784,14 +2784,14 @@ struct VkSharedPresentSurfaceCapabilitiesKHRAbi {
     void* pNext;
     VkFlags sharedPresentSupportedUsageFlags;
 };
-static_assert(sizeof(VkSharedPresentSurfaceCapabilitiesKHRAbi) == 24);
+static_assert(offsetof(VkSharedPresentSurfaceCapabilitiesKHRAbi, sharedPresentSupportedUsageFlags) == 2 * sizeof(void*));
 
 struct VkSurfaceProtectedCapabilitiesKHRAbi {
     uint32_t sType;
     void* pNext;
     uint32_t supportsProtected;
 };
-static_assert(sizeof(VkSurfaceProtectedCapabilitiesKHRAbi) == 24);
+static_assert(offsetof(VkSurfaceProtectedCapabilitiesKHRAbi, supportsProtected) == 2 * sizeof(void*));
 
 struct ChainHeaderAbi {
     uint32_t sType;

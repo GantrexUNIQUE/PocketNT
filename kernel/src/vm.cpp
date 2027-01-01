@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "file.hpp"
 #include "image.hpp"
 #include "log.hpp"
 #include "oldcpu.hpp"
@@ -28,8 +29,8 @@ bool valid_protection(u32 prot) {
 }
 
 // PAGE_TARGETS_INVALID and PAGE_TARGETS_NO_UPDATE, one bit: which addresses of code indirect calls may go to. Programs
-// that write code pass it (V8 does); no process here has that guard.
-static u32 without_targets(u32 prot) { return prot & 0xF0 ? prot & ~0x40000000u : prot; }
+// that write code pass it (V8 does); no process here has that guard. 0x20000000 comes with it in 32-bit programs (#610).
+static u32 without_targets(u32 prot) { return prot & 0xF0 ? prot & ~0x60000000u : prot; }
 
 int host_prot(u32 p) {
     if (p & PAGE_GUARD) return PROT_NONE;
@@ -123,12 +124,25 @@ u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top
         return false;
     };
     if (!top_down) {
-        u64 cand = lowest;
+        // What is there for less than this has no room for this either.
+        const u64 whole = align_up(size, kAllocationGranularity);
+        u64 from = kAllocationGranularity;
+        for (auto& k : known_)
+            if (k.size && k.size <= whole) from = std::max(from, k.from);
+        const bool all = lowest <= from;  // whether the search says something about everything below
+        u64 cand = std::max(lowest, from);
         for (int attempts = 0; attempts < 100000; ++attempts) {
             cand = align_up(cand, align);
             if (cand + size > limit || cand + size < cand) return 0;
             u64 lo;
-            if (!conflict(cand, lo)) return cand;
+            if (!conflict(cand, lo)) {
+                if (all && align == kAllocationGranularity) {
+                    auto k = std::find_if(known_.begin(), known_.end(), [&](const Known& e) { return e.size == whole; });
+                    if (k == known_.end()) k = known_.begin() + static_cast<ptrdiff_t>(next_known_++ % known_.size());
+                    *k = {whole, cand};
+                }
+                return cand;
+            }
             // Skip past the occupant.
             u64 next = cand;
             auto it = regions_.upper_bound(cand + size - 1);
@@ -152,6 +166,12 @@ u64 AddressSpace::find_free(u64 size, u64 lowest, u64 limit, u64 align, bool top
     return 0;
 }
 
+void AddressSpace::freed(u64 start) {
+    auto it = regions_.upper_bound(start);
+    const u64 hole = it == regions_.begin() ? 0 : std::prev(it)->second.end;
+    for (auto& k : known_) k.from = std::min(k.from, hole);
+}
+
 void AddressSpace::split_at(u64 addr) {
     auto it = regions_.upper_bound(addr);
     if (it == regions_.begin()) return;
@@ -166,9 +186,142 @@ void AddressSpace::apply(u64 start, u64 end, u32 state, u32 prot) {
     split_at(start);
     split_at(end);
     for (auto it = regions_.lower_bound(start); it != regions_.end() && it->first < end; ++it) {
+        it->second.extendible = false;
         it->second.state = state;
         it->second.prot = prot;
+        it->second.reset_hint = false;
+        it->second.marked = false;
     }
+    if (cleans_) {
+        clean_.erase(clean_.lower_bound(start), clean_.lower_bound(end));
+        cleans_ = clean_.size();
+    }
+}
+
+// A process can have 65,530 mappings (vm.max_map_count), and a piece of memory that is open takes two of them, with the closed gap
+// behind it. Browsers have tens of thousands of such pieces at a time, 40 KB in every 48 KB. Linux 6.13, and Android's 6.12, can
+// close single pages without a mapping of their own; what comes to them is stopped as before. So where a program has many regions,
+// small gaps stay in the mapping around them. On other phones the limit is as it was.
+static constexpr int kMark = 102, kUnmark = 103;  // MADV_GUARD_INSTALL, MADV_GUARD_REMOVE
+static constexpr u64 kSmallGap = 64 << 10;
+static constexpr size_t kManyRegions = 4096;
+
+static bool has_marks() {
+    static const bool has = [] {
+        if (pretend_old_linux()) return false;
+        void* p = mmap(nullptr, kPage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return false;
+        const bool done = madvise(p, kPage, kMark) == 0;
+        munmap(p, kPage);
+        return done;
+    }();
+    return has;
+}
+
+static bool plain(u32 state, u32 prot) { return state == MEM_COMMIT && host_prot(prot) == (PROT_READ | PROT_WRITE); }
+
+AddressSpace::Region* AddressSpace::region_at(u64 addr, u64 alloc_base) {
+    auto it = regions_.upper_bound(addr);
+    if (it == regions_.begin()) return nullptr;
+    --it;
+    return it->second.end > addr && it->second.alloc_base == alloc_base ? &it->second : nullptr;
+}
+
+// What was in the pages is gone, and they are closed.
+static bool mark_pages(u64 start, u64 end) { return madvise(reinterpret_cast<void*>(start), end - start, kMark) == 0; }
+
+void AddressSpace::set_marked(u64 start, u64 end) {
+    split_at(start);
+    split_at(end);
+    for (auto it = regions_.lower_bound(start); it != regions_.end() && it->first < end; ++it) it->second.marked = true;
+}
+
+// Linux' part of a commit in a reservation. The caller has seen that all of it is in one.
+bool AddressSpace::open_pages(u64 start, u64 end, u32 prot) {
+    auto it = std::prev(regions_.upper_bound(start));
+    const u64 ab = it->second.alloc_base;
+    bool marked = false;
+    for (; it != regions_.end() && it->first < end; ++it) marked |= it->second.marked;
+    u64 from = start, to = end;
+    if (plain(MEM_COMMIT, prot) && regions_.size() > kManyRegions && allocs_.at(ab).type == MEM_PRIVATE && has_marks()) {
+        for (u64 at = start; start - at <= kSmallGap;) {
+            const Region* r = region_at(at - 1, ab);
+            if (r && plain(r->state, r->prot)) from = at;
+            if (!r || r->state != MEM_RESERVE) break;
+            at = std::prev(regions_.upper_bound(at - 1))->first;
+        }
+        for (u64 at = end; at - end <= kSmallGap;) {
+            const Region* r = region_at(at, ab);
+            if (r && plain(r->state, r->prot)) to = at;
+            if (!r || r->state != MEM_RESERVE) break;
+            at = r->end;
+        }
+        if (from < start && mark_pages(from, start)) set_marked(from, start);
+        else from = start;
+        if (to > end && mark_pages(end, to)) set_marked(end, to);
+        else to = end;
+    }
+    if (mprotect(reinterpret_cast<void*>(from), to - from, host_prot(prot)) == 0 &&
+        (!marked || madvise(reinterpret_cast<void*>(start), end - start, kUnmark) == 0))
+        return true;
+    static bool said = false;
+    if (!said) logf("[vm] %llx bytes cannot be committed, with %zu regions: %s", (unsigned long long)(end - start), regions_.size(), strerror(errno));
+    said = true;
+    return false;
+}
+
+// Gives back a small piece between others, and leaves the mapping whole.
+bool AddressSpace::close_in_place(u64 start, u64 end) {
+    if (end - start > kSmallGap || regions_.size() <= kManyRegions || !has_marks()) return false;
+    const Region* here = region_at(start, std::prev(regions_.upper_bound(start))->second.alloc_base);
+    const auto joined = [](const Region* r) { return r && (r->marked || plain(r->state, r->prot)); };
+    return here && joined(here) && joined(region_at(start - 1, here->alloc_base)) && joined(region_at(end, here->alloc_base)) && mark_pages(start, end);
+}
+
+// Hints to Linux/Android that committed private anonymous pages may be reclaimed under memory pressure.
+// Uses MADV_FREE (lazy reclaim with no extra page fault unless RAM is actually needed) and falls back
+// to MADV_DONTNEED on older kernels that return EINVAL.
+static bool reclaim_pages(void* p, u64 len) {
+    if (!p || !len) return false;
+#ifdef MADV_FREE
+    if (madvise(p, static_cast<size_t>(len), MADV_FREE) == 0) return true;
+    if (errno != EINVAL) return false;
+#endif
+    return madvise(p, static_cast<size_t>(len), MADV_DONTNEED) == 0;
+}
+
+u64 AddressSpace::discard_range(u64 start, u64 end) {
+    if (start >= end) return 0;
+    split_at(start);
+    split_at(end);
+    u64 advised = 0;
+    for (auto it = regions_.lower_bound(start); it != regions_.end() && it->first < end; ++it) {
+        Region& r = it->second;
+        if (r.type != MEM_PRIVATE || r.state != MEM_COMMIT) continue;
+        if ((r.prot & PAGE_GUARD) || (r.prot & 0xFF) == PAGE_NOACCESS) continue;
+        const u64 seg_start = std::max(it->first, start);
+        const u64 seg_end = std::min(r.end, end);
+        if (seg_end <= seg_start) continue;
+        if (reclaim_pages(reinterpret_cast<void*>(seg_start), seg_end - seg_start)) {
+            r.reset_hint = true;
+            advised += seg_end - seg_start;
+        }
+    }
+    return advised;
+}
+
+bool AddressSpace::undo_reset_range(u64 start, u64 end) {
+    if (start >= end) return true;
+    auto it = regions_.upper_bound(start);
+    if (it != regions_.begin() && std::prev(it)->second.end > start) --it;
+    bool preserved = true;
+    for (; it != regions_.end() && it->first < end; ++it) {
+        if (it->second.reset_hint) {
+            it->second.reset_hint = false;
+            preserved = false;
+        }
+    }
+    return preserved;
 }
 
 static u64 zero_bits_limit(u64 zero_bits, u64 limit) {
@@ -194,6 +347,7 @@ AddressSpace::Alloc* AddressSpace::placeholder_at(u64 base, u64 size) {
 void AddressSpace::to_placeholder(u64 start, u64 size) {
     mmap(reinterpret_cast<void*>(start), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
     regions_.erase(regions_.lower_bound(start), regions_.lower_bound(start + size));
+    freed(start);
     regions_[start] = Region{start + size, start, PAGE_NOACCESS, MEM_RESERVE, 0, MEM_PRIVATE};
     allocs_[start] = Alloc{size, MEM_PRIVATE, nullptr, 0, true};
 }
@@ -239,10 +393,27 @@ NTSTATUS AddressSpace::join_placeholders(u64 start, u64 size) {
 
 NTSTATUS AddressSpace::allocate(u64& base, u64& size, u32 type, u32 prot, const VmPlacement& where) {
     if (!size) return invalid_param(4);
-    if (!(type & (MEM_COMMIT | MEM_RESERVE | MEM_RESET))) return invalid_param(5);
+    if (!(type & (MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_RESET_UNDO))) return invalid_param(5);
     prot = without_targets(prot);
     if (!valid_protection(prot)) return st::INVALID_PAGE_PROTECTION;
-    if (type & MEM_RESET) return st::SUCCESS;  // Contents may be discarded; keeping them is valid.
+    if (type & (MEM_RESET | MEM_RESET_UNDO)) {
+        if (!base) return invalid_param(2);
+        const u64 end = base + size;
+        if (end < base) return st::INVALID_PARAMETER;
+        // On Windows, MEM_RESET / MEM_RESET_UNDO only affect fully covered interior pages;
+        // partial leading or trailing pages are left untouched so neighboring data stays safe.
+        const u64 inner_start = align_up(base, kPage);
+        const u64 inner_end = align_down(end, kPage);
+        std::lock_guard lk(mu_);
+        if (inner_start < inner_end) {
+            if (type & MEM_RESET) {
+                discard_range(inner_start, inner_end);
+            } else if (!undo_reset_range(inner_start, inner_end)) {
+                return st::NOT_COMMITTED;
+            }
+        }
+        return st::SUCCESS;
+    }
     std::lock_guard lk(mu_);
     // Committing with no address picks one, as if MEM_RESERVE were given too.
     if ((type & MEM_COMMIT) && !base) type |= MEM_RESERVE;
@@ -272,7 +443,9 @@ NTSTATUS AddressSpace::allocate(u64& base, u64& size, u32 type, u32 prot, const 
             len = align_up(size, kPage);
             // Browsers keep room for a sandbox, half as much each time that there is not enough. With 39 bits the first that
             // fits is a quarter of everything, and what comes later, such as Edge's PDF viewer with 64 GB, finds none.
-            if (limit_ <= 1ull << 39 && len >= limit_ / 4) return st::NO_MEMORY;
+            // A garbage collector's memory is another matter: .NET's for servers, with which its compiler runs, wants 256 GB and
+            // ends the program without it. That is not reserved as memory without access.
+            if (limit_ <= 1ull << 39 && len >= limit_ / 4 && prot == PAGE_NOACCESS) return st::NO_MEMORY;
             u64 lim = zero_bits_limit(where.zero_bits, limit_ - kAllocationGranularity);
             // The translator takes addresses of 32 bits for granted, also where it does not ask for them. What is not for the
             // program goes above the 2 GB that most 32-bit programs can use.
@@ -325,7 +498,7 @@ NTSTATUS AddressSpace::allocate(u64& base, u64& size, u32 type, u32 prot, const 
             view.section->size = std::max(view.section->size, file_end);
         }
     }
-    if (mprotect(reinterpret_cast<void*>(start), end - start, host_prot(prot)) != 0) return st::NO_MEMORY;
+    if (!open_pages(start, end, prot)) return st::NO_MEMORY;
     apply(start, end, MEM_COMMIT, prot);
     base = start;
     size = end - start;
@@ -357,6 +530,7 @@ NTSTATUS AddressSpace::free(u64& base, u64& size, u32 type) {
         munmap(reinterpret_cast<void*>(ab), alloc.size);
         size = alloc.size;
         regions_.erase(regions_.lower_bound(ab), regions_.lower_bound(ab + alloc.size));
+        freed(ab);
         ec_mark(ab, alloc.size, false);
         allocs_.erase(ab);
         return st::SUCCESS;
@@ -366,9 +540,16 @@ NTSTATUS AddressSpace::free(u64& base, u64& size, u32 type) {
         u64 end = size ? align_up(base + size, kPage) : ab + alloc.size;
         if (end > ab + alloc.size) return st::UNABLE_TO_FREE_VM;
         void* p = reinterpret_cast<void*>(start);
-        madvise(p, end - start, MADV_DONTNEED);
-        mprotect(p, end - start, PROT_NONE);
+        // As it was before the commit, and not only without access: Linux never joins pages that were written to with the
+        // reserved ones around them again. Each piece would leave mappings behind, and a process can have 65,530 of them.
+        const bool marked = alloc.type == MEM_PRIVATE && close_in_place(start, end);
+        if (!marked && (alloc.type != MEM_PRIVATE || mmap(p, end - start, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)) {
+            madvise(p, end - start, MADV_DONTNEED);
+            mprotect(p, end - start, PROT_NONE);
+            if (has_marks()) madvise(p, end - start, kUnmark);  // apply() forgets them
+        }
         apply(start, end, MEM_RESERVE, 0);
+        if (marked) set_marked(start, end);
         base = start;
         size = end - start;
         return st::SUCCESS;
@@ -400,6 +581,25 @@ static bool detach_from_file(u64 start, u64 end, int prot) {
     return done;
 }
 
+// Pages of a view are to be copied when they are written to. Windows' database engine changes its files in memory like this, and
+// only after its log does it write to them.
+bool AddressSpace::make_private(u64 start, u64 end) {
+    auto it = std::prev(regions_.upper_bound(start));
+    if (it->second.type != MEM_MAPPED) return true;
+    const auto a = allocs_.find(it->second.alloc_base);
+    if (a == allocs_.end() || !a->second.section || a->second.section->fd < 0) return true;
+    split_at(start);
+    split_at(end);
+    for (it = regions_.lower_bound(start); it != regions_.end() && it->first < end; ++it) {
+        if (!it->second.shared) continue;
+        if (mmap(reinterpret_cast<void*>(it->first), it->second.end - it->first, host_prot(it->second.prot), MAP_PRIVATE | MAP_FIXED,
+                 a->second.section->fd, static_cast<off_t>(a->second.offset + it->first - a->first)) == MAP_FAILED)
+            return false;
+        it->second.shared = false;
+    }
+    return true;
+}
+
 NTSTATUS AddressSpace::protect(u64& base, u64& size, u32 prot, u32& old_prot) {
     prot = without_targets(prot);
     if (!valid_protection(prot)) return st::INVALID_PAGE_PROTECTION;
@@ -415,17 +615,20 @@ NTSTATUS AddressSpace::protect(u64& base, u64& size, u32 prot, u32& old_prot) {
     for (auto j = it; j != regions_.end() && j->first < end; ++j) {
         if (j->second.alloc_base != ab || j->second.state != MEM_COMMIT) return st::NOT_COMMITTED;
     }
+    if (prot & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY) && !make_private(start, end)) return st::NO_MEMORY;
     const int host = host_prot(prot);
     if (mprotect(reinterpret_cast<void*>(start), end - start, host) != 0 &&
         !(errno == EACCES && host & PROT_EXEC && allocs_.at(ab).type == MEM_IMAGE && detach_from_file(start, end, host)))
         return st::INVALID_PAGE_PROTECTION;
     apply(start, end, MEM_COMMIT, prot);
+    if (prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
+        for (auto j = regions_.lower_bound(start); j != regions_.end() && j->first < end; ++j) j->second.changed = true;
     base = start;
     size = end - start;
     return st::SUCCESS;
 }
 
-bool AddressSpace::query(u64 addr, MemInfo& out) {
+bool AddressSpace::query(u64 addr, MemInfo& out, bool* changed) {
     std::lock_guard lk(mu_);
     std::memset(&out, 0, sizeof(out));
     u64 page = align_down(addr, kPage);
@@ -441,6 +644,7 @@ bool AddressSpace::query(u64 addr, MemInfo& out) {
         out.State = r.state;
         out.Protect = r.state == MEM_COMMIT ? r.prot : 0;
         out.Type = r.type;
+        if (changed) *changed = r.changed;
         u64 end = r.end;
         for (auto j = std::next(it); j != regions_.end() && j->first == end; ++j) {
             if (j->second.alloc_base != r.alloc_base || j->second.state != r.state ||
@@ -474,6 +678,8 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
     u64 len = align_up(size, kPage) + behind;
     int flags = (shared ? MAP_SHARED : MAP_PRIVATE) | (fd < 0 ? MAP_ANONYMOUS : 0);
     u64 start = base;
+    const bool from_top = type & MEM_TOP_DOWN || (section && section->last);
+    type &= ~MEM_TOP_DOWN;
     if (type & MEM_REPLACE_PLACEHOLDER) {
         type &= ~MEM_REPLACE_PLACEHOLDER;
         if (!placeholder_at(start, len)) return st::CONFLICTING_ADDRESSES;
@@ -489,13 +695,13 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
         // An x64 program has its DLLs far from what it allocates, as on Windows. x64 compilers first try addresses of 32 bits
         // relative to the code. .NET's gives that up for good when it fails once, which is to be early: that it fails first
         // in a dynamic method, late, makes .NET crash when the method is freed.
-        u64 low = g_ec && type == MEM_IMAGE && !zero_bits ? 0x3000000000 : 0;
+        u64 low = ec_view() && type == MEM_IMAGE && !zero_bits ? 0x3000000000 : 0;
         if (g_wow_up && !zero_bits) {  // as in allocate(); the DLLs of ARM64 code are above
             low = type == MEM_IMAGE ? 1ull << 32 : 1ull << 31;
             if (type != MEM_IMAGE) lim = 1ull << 32;
         }
         for (int tries = 0;; ++tries) {
-            start = find_free(len, low, lim, 0, false);
+            start = find_free(len, low, lim, 0, from_top);
             if (!start && low) start = find_free(len, low = 0, lim = std::max(lim, zero_bits_limit(zero_bits, limit_ - kAllocationGranularity)), 0, false);
             if (!start) return st::NO_MEMORY;
             if (map_at(start, len, host_prot(prot), flags, fd, offset) != MAP_FAILED) break;
@@ -504,14 +710,41 @@ NTSTATUS AddressSpace::map_view(u64& base, u64 size, u32 type, u32 prot, int fd,
         }
     }
     len -= behind;
-    regions_[start] = Region{start + len, start, prot, MEM_COMMIT, prot, type};
+    regions_[start] = Region{start + len, start, prot, MEM_COMMIT, prot, type, shared && fd >= 0};
     allocs_[start] = Alloc{len, type, std::move(section), offset, false, behind};
     if (behind) regions_[start + len] = Region{start + len + behind, start + len, PAGE_NOACCESS, MEM_RESERVE, 0, MEM_PRIVATE};
     if (committed && committed < len) {
         mprotect(reinterpret_cast<void*>(start + committed), len - committed, PROT_NONE);
         apply(start + committed, start + len, MEM_RESERVE, 0);
+        regions_.at(start + committed).extendible = true;
     }
     base = start;
+    return st::SUCCESS;
+}
+
+NTSTATUS AddressSpace::extend_section(Section& section, u64& size) {
+    std::lock_guard lk(mu_);
+    struct stat sb;
+    if (fstat(section.fd, &sb) != 0) return errno_status(errno);
+    if (size > static_cast<u64>(sb.st_size) && ftruncate(section.fd, size) != 0) return st::SECTION_NOT_EXTENDED;
+    const u64 backed = std::max(static_cast<u64>(sb.st_size), size);
+    section.size = std::max(section.size, size);
+    size = section.size;
+
+    // Growing the file alone leaves the reserved part of each view inaccessible on the host.
+    // Only expose pages backed by the section, keeping the protection and sharing of each view.
+    const u64 available = std::min(size, backed);
+    for (const auto& [base, view] : allocs_) {
+        if (view.section.get() != &section || view.offset >= available) continue;
+        const u64 end = base + std::min(view.size, align_up(available - view.offset, kPage));
+        for (auto it = regions_.lower_bound(base); it != regions_.end() && it->first < end; ++it) {
+            const Region& r = it->second;
+            if (!r.extendible) continue;
+            const u64 first = it->first, last = std::min(r.end, end);
+            if (mprotect(reinterpret_cast<void*>(first), last - first, host_prot(r.alloc_prot)) != 0) return st::SECTION_NOT_EXTENDED;
+            apply(first, last, MEM_COMMIT, r.alloc_prot);
+        }
+    }
     return st::SUCCESS;
 }
 
@@ -519,6 +752,7 @@ void AddressSpace::drop_behind(u64 end, u64 size) {
     pieces_unmapped(end);
     munmap(reinterpret_cast<void*>(end), size);
     regions_.erase(regions_.lower_bound(end), regions_.lower_bound(end + size));
+    freed(end);
 }
 
 NTSTATUS AddressSpace::unmap_view(u64 base, bool leave_placeholder) {
@@ -534,6 +768,7 @@ NTSTATUS AddressSpace::unmap_view(u64 base, bool leave_placeholder) {
     if (leave_placeholder) return to_placeholder(ab, a->second.size), st::SUCCESS;
     munmap(reinterpret_cast<void*>(ab), a->second.size);
     regions_.erase(regions_.lower_bound(ab), regions_.lower_bound(ab + a->second.size));
+    freed(ab);
     ec_mark(ab, a->second.size, false);
     allocs_.erase(a);
     return st::SUCCESS;
@@ -558,7 +793,6 @@ std::vector<std::shared_ptr<Section>> AddressSpace::sections() {
 }
 
 static bool access_ok(u32 prot, bool write) {
-    if (prot & PAGE_GUARD) return false;
     switch (prot & 0xFF) {
         case PAGE_READONLY:
         case PAGE_EXECUTE:
@@ -572,36 +806,70 @@ static bool access_ok(u32 prot, bool write) {
 }
 
 
-bool AddressSpace::readable(u64 addr, u64 len) {
-    std::lock_guard lk(mu_);
-    u64 end = addr + (len ? len : 1);
+bool AddressSpace::accessible(u64 addr, u64 len, bool write) {
+    const u64 end = addr + (len ? len : 1);
     if (end < addr) return false;
-    auto it = regions_.upper_bound(addr);
-    if (it == regions_.begin()) return false;
-    --it;
-    for (u64 cur = addr; cur < end;) {
-        if (it == regions_.end() || it->first > cur || it->second.end <= cur) return false;
-        if (it->second.state != MEM_COMMIT || !access_ok(it->second.prot, false)) return false;
-        cur = it->second.end;
-        ++it;
+    u64 guard = 0;
+    {
+        std::lock_guard lk(mu_);
+        auto it = regions_.upper_bound(addr);
+        if (it == regions_.begin()) return false;
+        --it;
+        for (u64 cur = addr; cur < end && !guard;) {
+            if (it == regions_.end() || it->first > cur || it->second.end <= cur) return false;
+            if (it->second.state != MEM_COMMIT) return false;
+            if (it->second.prot & PAGE_GUARD) guard = cur;
+            else if (!access_ok(it->second.prot, write)) return false;
+            cur = it->second.end;
+            ++it;
+        }
     }
-    return true;
+    // What a program gives to the kernel can be on a part of its stack that it has not been to yet.
+    return !guard || (grow_stack(guard) != StackGrowth::None && accessible(addr, len, write));
 }
 
-bool AddressSpace::writable(u64 addr, u64 len) {
+// A clean page is not writable, so that a write to it is stopped.
+static bool protect_page(u64 page, int host, bool clean) {
+    return mprotect(reinterpret_cast<void*>(page), kPage, clean ? host & ~PROT_WRITE : host) == 0;
+}
+
+void AddressSpace::mark(u64 start, u64 size, bool clean) {
     std::lock_guard lk(mu_);
-    u64 end = addr + (len ? len : 1);
-    if (end < addr) return false;
-    auto it = regions_.upper_bound(addr);
-    if (it == regions_.begin()) return false;
-    --it;
-    for (u64 cur = addr; cur < end;) {
-        if (it == regions_.end() || it->first > cur || it->second.end <= cur) return false;
-        if (it->second.state != MEM_COMMIT || !access_ok(it->second.prot, true)) return false;
-        cur = it->second.end;
-        ++it;
+    const u64 end = align_up(start + size, kPage);
+    for (u64 page = align_down(start, kPage); page < end; page += kPage) {
+        auto it = regions_.upper_bound(page);
+        if (it == regions_.begin() || (--it)->second.end <= page || it->second.state != MEM_COMMIT) continue;
+        const int host = host_prot(it->second.prot);
+        if (!(host & PROT_WRITE) || !(host & PROT_EXEC)) continue;
+        if (clean ? !clean_.insert(page).second : !clean_.erase(page)) continue;
+        protect_page(page, host, clean);
     }
-    return true;
+    cleans_ = clean_.size();
+}
+
+bool AddressSpace::clean(u64 addr) {
+    if (!cleans_) return false;
+    std::lock_guard lk(mu_);
+    return clean_.count(align_down(addr, kPage)) != 0;
+}
+
+std::vector<u64> AddressSpace::open_clean(u64 addr, u64 len) {
+    std::vector<u64> pages;
+    if (!cleans_ || !len) return pages;
+    std::lock_guard lk(mu_);
+    for (auto it = clean_.lower_bound(align_down(addr, kPage)); it != clean_.end() && *it < addr + len; ++it) pages.push_back(*it);
+    for (u64 p : pages) mark(p, kPage, false);
+    return pages;
+}
+
+bool AddressSpace::allowed_since(u64 addr, int access) {
+    std::lock_guard lk(mu_);
+    const u64 page = align_down(addr, kPage);
+    auto it = regions_.upper_bound(page);
+    if (it == regions_.begin() || (--it)->second.end <= page || it->second.state != MEM_COMMIT) return false;
+    const int host = host_prot(it->second.prot);
+    // Set once more, so that it cannot be stopped here for ever.
+    return host & access && protect_page(page, host, clean_.count(page));
 }
 
 bool AddressSpace::clear_guard(u64 addr) {

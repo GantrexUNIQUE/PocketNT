@@ -1,0 +1,102 @@
+// What pntgl says goes to a file in the Windows profile, so that the app's report can show it:
+// C:\Users\user\AppData\Local\PocketNT\pntgl.log. With POCKETNT_GL_LOG=1 it also writes details.
+#include "gl.hpp"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+namespace gl {
+
+namespace {
+
+SRWLOCK lock = SRWLOCK_INIT;
+HANDLE file = INVALID_HANDLE_VALUE;
+bool tried = false;
+int verbose = -1;
+int notes = 0;
+constexpr int kMaxNotes = 8000;
+
+void make_dir(const WCHAR* dir) {
+    WCHAR at[MAX_PATH];
+    const size_t n = wcslen(dir);
+    if (n >= MAX_PATH) return;
+    wcscpy(at, dir);
+    for (size_t i = 3; at[i]; ++i) {
+        if (at[i] == L'\\' || at[i] == L'/') {
+            const WCHAR c = at[i];
+            at[i] = 0;
+            CreateDirectoryW(at, nullptr);
+            at[i] = c;
+        }
+    }
+    CreateDirectoryW(at, nullptr);
+}
+
+void ensure_open() {
+    if (tried) return;
+    tried = true;
+    WCHAR dir[MAX_PATH] = L"C:\\Users\\user\\AppData\\Local";
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH);
+    (void)n;
+    const size_t len = wcslen(dir);
+    if (len == 0 || len + 32 >= MAX_PATH) wcscpy(dir, L"C:\\Users\\user\\AppData\\Local");
+    if (dir[wcslen(dir) - 1] == L'\\') dir[wcslen(dir) - 1] = 0;
+    wcscat(dir, L"\\PocketNT");
+    make_dir(dir);
+    wcscat(dir, L"\\pntgl.log");
+    file = CreateFileW(dir, FILE_APPEND_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+void append(const char* s) {
+    AcquireSRWLockExclusive(&lock);
+    ensure_open();
+    if (file != INVALID_HANDLE_VALUE) {
+        DWORD wrote = 0;
+        WriteFile(file, s, DWORD(strlen(s)), &wrote, nullptr);
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+
+bool loud() {
+    if (verbose < 0) {
+        WCHAR b[8] = {};
+        const DWORD n = GetEnvironmentVariableW(L"POCKETNT_GL_LOG", b, 8);
+        verbose = (n > 0 && n < 8 && b[0] != 0 && b[0] != L'0') ? 1 : 0;
+    }
+    return verbose != 0;
+}
+
+}  // namespace
+
+void say(const char* f, ...) {
+    char b[700];
+    va_list a;
+    va_start(a, f);
+    vsnprintf(b, sizeof b, f, a);
+    va_end(a);
+    char line[740];
+    snprintf(line, sizeof line, "%lu %s\r\n", (unsigned long)GetTickCount(), b);
+    append(line);
+    OutputDebugStringA(b);
+}
+
+void note(const char* f, ...) {
+    if (!loud()) return;
+    AcquireSRWLockExclusive(&lock);
+    const bool room = notes < kMaxNotes;
+    if (room) ++notes;
+    ReleaseSRWLockExclusive(&lock);
+    if (!room) return;
+    char b[700];
+    va_list a;
+    va_start(a, f);
+    vsnprintf(b, sizeof b, f, a);
+    va_end(a);
+    char line[740];
+    snprintf(line, sizeof line, "%lu [pntgl] %s\r\n", (unsigned long)GetTickCount(), b);
+    append(line);
+}
+
+}  // namespace gl

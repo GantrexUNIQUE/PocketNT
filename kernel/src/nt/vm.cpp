@@ -8,6 +8,7 @@
 #include "../ke.hpp"
 #include "../log.hpp"
 #include "../syscall.hpp"
+#include "../unaligned.hpp"
 #include "../vm.hpp"
 
 namespace pn {
@@ -52,6 +53,7 @@ NTSYS(NtAllocateVirtualMemory) {
     NTSTATUS r = AddressSpace::get().allocate(b, s, c.arg32(4), c.arg32(5), where);
     PN_TRACE("    memory %llx, %llx bytes", (unsigned long long)b, (unsigned long long)s);
     if (nt_success(r)) {
+        if (c.arg32(4) & MEM_RESERVE) room_for_detours(b, s);
         *base = b;
         *size = s;
     }
@@ -84,6 +86,7 @@ NTSYS(NtAllocateVirtualMemoryEx) {
     PN_TRACE("    out: base %llx size %llx", (unsigned long long)b, (unsigned long long)s);
     if (nt_success(r)) {
         if (ec) ec_mark(b, s, true);
+        if (c.arg32(3) & MEM_RESERVE) room_for_detours(b, s);
         *base = b;
         *size = s;
     }
@@ -245,8 +248,11 @@ NTSYS(NtQueryVirtualMemory) {
             for (u64 at = buf; at < buf + processed; at += 16) {
                 MemInfo mi;
                 u64 attrs = 0;
-                if (as.query(*gp<u64>(at), mi) && mi.State == MEM_COMMIT)
+                bool changed = false;
+                if (as.query(*gp<u64>(at), mi, &changed) && mi.State == MEM_COMMIT)
                     attrs = 1 | (static_cast<u64>(mi.Protect & 0x7FF) << 4) | (mi.Type != MEM_PRIVATE ? (1ull << 15) : 0);
+                // SharedOriginal: still as it is in the file. Windows' translator keeps what it translated of a program only then.
+                if (mi.Type == MEM_IMAGE && attrs && !changed) attrs |= 1ull << 30;
                 *gp<u64>(at + 8) = attrs;
             }
             if (ret) *ret = processed;
@@ -291,10 +297,18 @@ NTSYS(NtFlushProcessWriteBuffers) {
 }
 
 // (process, class, how many, {address, bytes}[], information*, its size). Most are hints, as what to fetch before it is used. But 3,
-// VmPageDirtyStateInformation, is a request: Windows' translator asks to be told of writes to code, and then leaves its own checks
-// out. Writes are not followed here, so it has to keep them.
+// VmPageDirtyStateInformation, is a request: Windows' translator asks to be told of writes to code that it has translated (0), or
+// no longer (1).
 NTSYS(NtSetInformationVirtualMemory) {
-    if (c.arg32(1) == 3) return st::NOT_SUPPORTED;
+    if (c.arg32(1) == 3) {
+        if (!(g_ec || g_wow) || !is_self(c.arg(0))) return st::NOT_SUPPORTED;
+        if (c.arg32(5) < 4 || *gp<u32>(c.arg(4)) > 1) return st::INVALID_PARAMETER;
+        for (u64 i = 0; i < c.arg(2); ++i) {
+            const u64* range = gp<u64>(c.arg(3) + 16 * i);
+            PN_TRACE("    %s: %llx, %llx bytes", *gp<u32>(c.arg(4)) ? "dirty" : "clean", (unsigned long long)range[0], (unsigned long long)range[1]);
+            AddressSpace::get().mark(range[0], range[1], !*gp<u32>(c.arg(4)));
+        }
+    }
     return st::SUCCESS;
 }
 // Garbage collectors ask which pages were written to since the last time (MEM_WRITE_WATCH). Writes are

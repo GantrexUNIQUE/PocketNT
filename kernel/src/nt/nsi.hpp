@@ -10,10 +10,23 @@
 
 namespace pn {
 
+// The phone has another network, or a VPN has come or gone. `network` is Android's number for
+// it. The first call only looks.
+void network_changed(u64 network);
+u32 networks_seen();  // counts the changes; the requests of this program are tried again at each (retry_io)
+
 NTSTATUS nsi_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& info);
 
 // Sends an echo request (nt/icmp.cpp). `key` and `data` are the row's; the answer comes as a change of it.
 NTSTATUS icmp_echo(bool v6, u64 key, u64 data);
+
+// A socket of a program in this session (nt/afd.cpp).
+struct ListedSocket {
+    u64 pid = 0;
+    bool tcp = false, listening = false;
+    sockaddr_in6 local{}, remote{};  // or sockaddr_in
+};
+std::vector<ListedSocket> listed_sockets();
 
 struct Interface {
     std::string name;   // the host's
@@ -23,6 +36,8 @@ struct Interface {
     bool up = false;
     std::u16string guid;  // with braces
     u8 guid_bytes[16] = {};
+    u8 address[6] = {};         // of the hardware, as programs see it
+    u16 address_length = 0;     // 0: it has none
     struct Address {
         sockaddr_in6 a;  // or a sockaddr_in
         u8 prefix;
@@ -33,6 +48,7 @@ struct Interface {
     u64 luid() const { return static_cast<u64>(type) << 48 | static_cast<u64>(index) << 24; }
 };
 std::vector<Interface> interfaces();
+std::u16string interface_description(const Interface& i);  // the adapter's name
 
 // The virtual name server (dns.cpp): programs see kNameServer:53; its socket is on a port of the
 // loopback interface, which the socket layer puts in place of it.

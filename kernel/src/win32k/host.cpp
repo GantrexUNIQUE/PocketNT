@@ -9,6 +9,7 @@
 //                     i <x> <y> <width> <height>             where the caret is; zeros: none
 //                     c <x> <y> <buttons>                    the pointer, where it is now
 //                     k <left> <top> <right> <bottom>        where a mouse can go: a program may keep it in
+//                     L <klid> <only>                        keyboard after a switch, or the only one for Ctrl+Shift
 //                     n <count>                              visible top-level windows
 //                     p <text>                               the clipboard's text (\n, \\ escaped)
 //                     a 1                                    a program records: the microphone is needed
@@ -16,6 +17,7 @@
 //                     s <verb> <path or address>             Android is to open or share a file
 //                     x <restart>                            the session has ended
 //   from it:          input lines (input.cpp), and
+//                     z <width> <height> [dpi]             desktop pixels and optional live scale
 //                     r<TAB>program<TAB>argument...          starts a program
 //
 // Without one, input comes from the file or FIFO POCKETNT_INPUT, and the frame is also
@@ -23,7 +25,11 @@
 #include "host.hpp"
 
 #include "blend.hpp"
+#include "vulkan.hpp"
 
+#include <android/hardware_buffer.h>
+
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -42,6 +48,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -58,11 +65,21 @@
 #include "../log.hpp"
 #include "../oldlinux.hpp"
 #include "../nls.hpp"
+#include "../nt/nsi.hpp"
+#include "../nt/pad.hpp"
 #include "../nt/power.hpp"
 #include "draw.hpp"
+#include "gpu.hpp"
 #include "window.hpp"
 
+namespace pn { std::string task_rows(); }
+
 namespace pn::win32k {
+
+using pntvk::DirectMsg;
+using pntvk::DirectOp;
+using pntvk::DirectReply;
+
 
 Display& display() { return shared_state<Display>(SLOT_DISPLAY); }
 
@@ -105,11 +122,12 @@ std::string numbers(char what, std::initializer_list<i32> v) {
 // and again when it has another size. Then it may send what input.cpp describes, and
 //   r<TAB>program<TAB>argument...   starts a program
 //   f                               the input comes from here now
+//   g                               first, that it says so for each d, and then: that part is copied, the picture may change again
 //   o <hwnd>                        asks for a window's icon
 //   x <hwnd>                        asks a window to close
 // It is told, by lines too:
 //   f <width> <height> <bytes a row> <offset>   the picture, with its shared memory
-//   d <x> <y> <width> <height>                  a part of it changed
+//   d <x> <y> <width> <height>                  a part of it changed; it stays as it is until the display's g
 //   i <x> <y> <w> <h> <x> <y> <w> <h>           the caret, and the window it is in
 //   g <1|2> <x> <y>             what a finger that moves does there: 1 scroll, 2 drag
 //   q <shape>                   the pointer (IDC_*), 0 for none
@@ -117,23 +135,28 @@ std::string numbers(char what, std::initializer_list<i32> v) {
 //   e | m                       a view's window is gone | was minimized
 // and, for the desktop:
 //   l <hwnd> <1 if minimized><TAB>program<TAB>title   a window, new or changed;  - <hwnd>   it is gone
+//   T <hwnd> <id> <size> <hex><TAB>tip                a Windows tray icon, new or changed;  t <hwnd> <id>   it is gone
 //   w <hwnd>                    the window in front, 0 for none;  u <hwnd>   the same, but it has a view
 //   o <hwnd> <size> <hex>       an icon, BGRA
 //   h 1                         the shell is there, with its taskbar
-//   n <windows>, p <text>, a 1 (a program records), y <0|1> (the screen has to stay on), s <verb> <path>, x <1 to start again>
+//   n <windows>, p <text>, N <title><TAB><body>, a 1 (a program records), y <0|1> (the screen has to stay on), s <verb> <path>, x <1 to start again>
 
 struct Client {
     int fd = -1;
     bool known = false, gone = false, fresh = false;
     u64 view = 0;
     i32 w = 0, h = 0;  // what it asks for
-    bool hidden = false;
+    std::atomic<u32> new_dpi{0};
+    std::atomic<bool> hidden{false};
     std::string pending;     // an icon asked for
+    std::atomic<u32> told{1}, copied{0};  // how many d it was sent, and how many g came, both with the first one
+    std::atomic<bool> held{false};        // a part changed that it has not been sent, as it still copies
     // Only the composing thread uses these.
     int memory = -1;
     u8* frame = nullptr;
     i32 frame_w = 0, frame_h = 0;
     Rect caret, caret_in;
+    bool away = false;  // a view that was not drawn, since nobody saw it
     DrawnCaret drawn;
     bool closed = false, minimized = false;
     i32 touch_x = -1, touch_y = -1;
@@ -141,6 +164,10 @@ struct Client {
     i32 seen_x = -1, seen_y = -1;  // the pointer, as last told: where it is and which buttons are down
     u32 seen_buttons = ~0u;
     Rect clip;             // where the mouse can go, as last told
+    bool mouse_held = false;  // whether a game holds it, as last told
+    Rect unseen;           // of a view: what changed since it was drawn
+    u64 told_at = 0;
+    bool late = false;     // it took too long to copy, and is not waited for until it has caught up
     ~Client() {
         if (frame) munmap(frame, kFrameHeader + size_t(frame_w) * frame_h * 4);
         if (memory >= 0) ::close(memory);
@@ -154,6 +181,28 @@ std::vector<std::shared_ptr<Client>> clients() {
     std::lock_guard lk(g_clients_mu);
     std::erase_if(g_clients, [](auto& c) { return c->gone; });
     return g_clients;
+}
+
+// Whether its picture has to stay as it is: one that changes while it is copied shows a window that moves in two places at
+// once. A display that never says when it has copied is not waited for, nor one that has stopped.
+bool copying(Client& c) {
+    if (c.gone || !c.known || c.hidden || !c.copied) return false;
+    if (c.copied == c.told) c.late = false;
+    else if (now_ms() - c.told_at >= 1000) c.late = true;
+    return c.copied != c.told && !c.late;
+}
+
+// Whether what changed has to wait for this display. Its g wakes the composing thread then.
+bool hold(Client& c, const Rect& changed) {
+    c.held = !changed.empty();  // before the look, or a g could come unseen in between
+    if (!copying(c)) c.held = false;
+    return c.held;
+}
+
+std::string changed(Client& c, const Rect& r) {
+    ++c.told;
+    c.told_at = now_ms();
+    return numbers('d', {r.left, r.top, r.width(), r.height()});
 }
 
 // Only the composing thread writes to the display.
@@ -173,6 +222,141 @@ void say(Client& c, const std::string& line) {
 void say(const std::string& line) {
     for (auto& c : clients())
         if (c->known && !c->view) say(*c, line);
+}
+
+
+// ---- direct present -----------------------------------------------------------------------
+//
+// A Vulkan swap chain of a window shown alone (ProgramActivity) draws into AHardwareBuffers of its own, and the
+// Android view shows them on the screen (app/jni/direct): the pixels never go into the window's surface, into the
+// composed frame or into the app's Bitmap. The app connects to <session>.direct and says which window it is
+// ("G <hwnd>"); the kernel sends the Android buffer handles there (AHardwareBuffer_sendHandleToUnixSocket) and talks
+// to the view's own session connection with these lines:
+//   to the app:   C <width> <height> <count>   the swap chain has these Android buffers
+//                 Q <slot>                    show this one
+//                 G 1 | G 0                   stop | resume drawing the composed frame
+//                 X                           the direct session is over; close the surface helper
+//   from the app: D <slot>                    the buffer was shown and can be drawn into again (-1: it failed)
+//                 F                           the app could not open the buffers: fall back to the window
+//
+// The Vulkan daemon (driver/vulkan, another process) asks for these buffers over its own socket (kDirectFd) and
+// calls direct present through direct_serve() below.
+struct DirectView {
+    int fd = -1;             // <session>.direct: the kernel sends the Android buffer handles there
+    u64 hwnd = 0;
+    u32 count = 0;
+    u32 owner = 0;           // 0: nobody, kDirectVulkan, kDirectOpenGL
+    void* buffers[8] = {};   // AHardwareBuffer*, one for each image of the swap chain
+    bool busy[8] = {};       // acquired by the program and not shown yet
+    bool active = false;     // a swap chain uses this view now
+    int shown = -1;          // the slot the app said it showed, -1 none yet
+};
+constexpr u32 kDirectVulkan = 1, kDirectOpenGL = 2;
+std::mutex g_direct_mu;
+std::condition_variable g_direct_cv;
+std::map<u64, std::shared_ptr<DirectView>> g_direct;
+
+void direct_tell(u64 hwnd, const std::string& line) {
+    std::shared_ptr<Client> c;
+    {
+        std::lock_guard lk(g_clients_mu);
+        for (auto& x : g_clients)
+            if (!x->gone && x->view == hwnd) {
+                c = x;
+                break;
+            }
+    }
+    if (c) say(*c, line);
+}
+
+void direct_drop_buffers(DirectView& v) {
+    for (u32 i = 0; i < v.count && i < 8; ++i) {
+        if (v.buffers[i]) AHardwareBuffer_release(static_cast<AHardwareBuffer*>(v.buffers[i]));
+        v.buffers[i] = nullptr;
+        v.busy[i] = false;
+    }
+    v.count = 0;
+}
+
+bool direct_in_use(u64 hwnd) {
+    std::lock_guard lk(g_direct_mu);
+    auto it = g_direct.find(hwnd);
+    return it != g_direct.end() && it->second->active;
+}
+
+// Ends the direct path of a window (`fd` only when it is that connection, `owner` only when that backend owns it):
+// the composed frame is drawn again and the app's surface helper is told to close. The swap chain, if it goes on,
+// copies into the window as before.
+void direct_end(u64 hwnd, int fd = -1, u32 owner = 0) {
+    std::shared_ptr<DirectView> v;
+    {
+        std::lock_guard lk(g_direct_mu);
+        auto it = g_direct.find(hwnd);
+        if (it == g_direct.end() || (fd >= 0 && it->second->fd != fd) || (owner && it->second->owner != owner)) return;
+        v = it->second;
+        g_direct.erase(it);
+        direct_drop_buffers(*v);
+        g_direct_cv.notify_all();
+    }
+    if (v->fd >= 0) {
+        ::shutdown(v->fd, SHUT_RDWR);  // wakes the thread that watches the connection
+        ::close(v->fd);
+    }
+    direct_tell(hwnd, "X");
+    direct_tell(hwnd, "G 0");
+    if (v->active) logf("[session] direct present of window %llx ended", static_cast<unsigned long long>(hwnd));
+}
+
+// The app's connections to <session>.direct: a hello line "G <hwnd>", then nothing more from the app.
+void accept_direct(int listener) {
+    for (;;) {
+        int fd = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+        if (fd < 0) {
+            ::usleep(100000);
+            continue;
+        }
+        ucred who{};
+        socklen_t n = sizeof who;
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &n) != 0 || who.uid != getuid()) {
+            ::close(fd);
+            continue;
+        }
+        std::thread([fd] {
+            timeval tv{2, 0};
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            std::string hello;
+            char ch;
+            while (hello.size() < 64 && ::recv(fd, &ch, 1, 0) == 1) {
+                if (ch == '\n') break;
+                hello.push_back(ch);
+            }
+            unsigned long long hwnd = 0;
+            if (hello.size() < 3 || hello[0] != 'G' || std::sscanf(hello.c_str() + 1, "%llu", &hwnd) != 1 || !hwnd) {
+                ::close(fd);
+                return;
+            }
+            tv = {0, 0};
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+            auto v = std::make_shared<DirectView>();
+            v->fd = fd;
+            v->hwnd = hwnd;
+            {
+                std::lock_guard lk(g_direct_mu);
+                if (auto old = g_direct.find(hwnd); old != g_direct.end()) {
+                    direct_drop_buffers(*old->second);
+                    const int old_fd = old->second->fd;
+                    old->second->fd = -1;
+                    g_direct.erase(old);
+                    if (old_fd >= 0) ::close(old_fd);
+                }
+                g_direct[hwnd] = v;
+            }
+            // Nothing is sent on this connection after the hello: when it is readable, the app closed it.
+            pollfd p{fd, POLLIN, 0};
+            while (::poll(&p, 1, -1) < 0 && errno == EINTR) {}
+            direct_end(static_cast<u64>(hwnd), fd);
+        }).detach();
+    }
 }
 
 // ---- composing ----------------------------------------------------------------------------
@@ -209,6 +393,9 @@ void show_glass(Window* w, const Rect& r0) {
             const u32* from = w->surf + size_t(y - wr.top) * w->surf_w - wr.left;
             u32* to = frame_pixels() + size_t(y) * g_to.w;
             for (i32 x = r.left; x < r.right; ++x) {
+                // Newly exposed glass has no client pixels yet. Its allocation marker
+                // is not a premultiplied colour and must not be added to the frame.
+                if (from[x] == kUndrawn) continue;
                 u32 f = from[x], back = mix(0, to[x], f >> 24), out = 0;
                 for (int sh : {16, 8, 0}) out |= std::min<u32>(255, (f >> sh & 0xFF) + (back >> sh & 0xFF)) << sh;
                 to[x] = out;
@@ -218,8 +405,26 @@ void show_glass(Window* w, const Rect& r0) {
 }
 
 // A window without a bitmap of its own (WS_EX_NOREDIRECTIONBITMAP) shows what is behind it where its
-// children have drawn nothing: the desktop's icons are such a layer.
-bool see_through(Window* w) { return (w->exstyle() & 0x200000) && !w->overlays; }
+// children have drawn nothing: the desktop's icons are such a layer. A frame with a caption is DWM's, and never like that.
+bool see_through(Window* w) { return w->no_bitmap() && !w->overlays; }
+
+// The same where a tree of visuals is all there is to see: docks, tips and the like have round corners and glass. One with a
+// caption would have a backdrop by DWM (Mica) under its visuals, and has its surface instead.
+bool visuals_alone(Window* w) { return w->no_bitmap() && w->overlays; }
+
+// A child of the shell's that it has made itself.
+bool shells_own(Window* w) {
+    const Window* p = w->parent();
+    return w->pid == p->pid && p->cls && str(p->cls->name) == u"Progman";
+}
+
+// Whether the window has children with pictures of their own (Window::layer).
+bool has_layers(Window* w) {
+    if (w->exstyle() & 0x200000)
+        for (Window* k = w->first_child(); k; k = k->next())
+            if (k->layer() && k->visible()) return true;
+    return false;
+}
 
 void blend_window(Window* w, const Rect& r0) {
     const Rect wr = w->rect();
@@ -227,7 +432,8 @@ void blend_window(Window* w, const Rect& r0) {
     if (r.empty()) return;
     u32* out = frame_pixels();
     const bool colorkey = (w->layered & 1) != 0;
-    const bool premul = (w->layered & 4) || see_through(w);
+    // The desktop's icons are drawn with alpha. Any other layer is as solid as it was made.
+    const bool premul = (w->layered & 4) || see_through(w) || (w->layer() && shells_own(w));
     const u32 alpha = w->alpha;
     for (i32 y = r.top; y < r.bottom; ++y) {
         const u32* from = w->surf + size_t(y - wr.top) * w->surf_w - wr.left;
@@ -261,6 +467,10 @@ void blend_window(Window* w, const Rect& r0) {
             }
         }
 #endif
+        if (!colorkey && !premul) {
+            mix_row(to + x, from + x, r.right - x, static_cast<u8>(alpha));
+            continue;
+        }
         for (; x < r.right; ++x) {
             u32 s = from[x];
             if (colorkey && (s & 0xFFFFFF) == w->colorkey) continue;
@@ -290,25 +500,180 @@ void lay_over(Window* w, const Rect& r0) {
     for (size_t i = kids.size(); i-- > 0;) lay_over(kids[i], r);
 }
 
+// A window without a bitmap of its own that has layers: from the lowest child to the highest, each with its picture and its visuals.
+void show_layers(Window* w, const Rect& r0) {
+    const Rect r = intersect(r0, w->client());
+    std::vector<Window*> kids;
+    for (Window* k = w->first_child(); k; k = k->next())
+        if (k->visible() && !k->destroying) kids.push_back(k);
+    for (size_t i = kids.size(); i-- > 0;) {
+        Window* k = kids[i];
+        // The shell's own layer for the wallpaper is black: ours is below all windows, and shows through.
+        if (shells_own(k) && k->cls && str(k->cls->name) == u"WorkerW") continue;
+        if (k->layer()) {
+            if (!(k->layered & 8) && !shells_own(k)) continue;  // not told how to look yet
+            if (k->surf) blend_window(k, r);
+        }
+        lay_over(k, r);
+    }
+}
+
+// The resize margins belong to the window for input and layout, but only
+// one pixel beside the client belongs in the picture. A custom client can
+// extend through any of the margins. Never cut into it or its scroll bars.
+Rect visible_frame(Window* w) {
+    const u32 s = w->style();
+    if ((s & WS_CAPTION) != WS_CAPTION || (s & (WS_MINIMIZE | WS_MAXIMIZE)) ||
+        w->layered || w->has_shape || w->server_proc || w->own_picture || see_through(w) || w->view_w) return {};
+    Rect r = w->rect(), c = w->client();
+    if (c.empty() || r.width() < dp(32) || r.height() < dp(32)) return {};
+    const i32 inset = std::max(0, frame_width(w) - 1);
+    r.left += std::clamp(c.left - r.left - 1, 0, inset);
+    r.right -= std::clamp(r.right - c.right - 1, 0, inset);
+    r.bottom -= std::clamp(r.bottom - c.bottom - 1, 0, inset);
+    return r;
+}
+
+void opaque_window(Window* w, const Rect& r) {
+    copy_window(w, r);
+    show_glass(w, r);
+    if (w->overlays) lay_over(w, r);
+}
+
+// Beside a maximized window: each row goes on in the colour that the window ends with.
+void extend(Window* w, const Rect& r, int side) {
+    const Rect work = work_area(), c = w->client();
+    const i32 from = side ? std::min(work.right, c.right) - 1 : std::max(work.left, c.left);
+    const Rect column{from, r.top, from + 1, r.bottom};
+    if (from < 0 || from >= g_to.w || c.empty()) return;
+    // Another window may cover the column: what is there comes back.
+    std::vector<u32> kept(size_t(r.height()));
+    for (i32 y = r.top; y < r.bottom; ++y) kept[size_t(y - r.top)] = frame_pixels()[size_t(y) * g_to.w + from];
+    opaque_window(w, column);
+    for (i32 y = r.top; y < r.bottom; ++y) {
+        u32* row = frame_pixels() + size_t(y) * g_to.w;
+        std::fill(row + r.left, row + r.right, row[from]);
+        row[from] = kept[size_t(y - r.top)];
+    }
+}
+
+// Signed distance to a rounded rectangle at the pixel centre. Straight
+// edges, including most of the shadow, need no square root.
+float frame_distance(const Rect& b, int x, int y, int radius) {
+    int dx = std::max(b.left - x, x + 1 - b.right) + radius;
+    int dy = std::max(b.top - y, y + 1 - b.bottom) + radius;
+    if (dx <= 0 || dy <= 0) return std::max(dx, dy) - radius - 0.5f;
+    return std::sqrt((dx - 0.5f) * (dx - 0.5f) + (dy - 0.5f) * (dy - 0.5f)) - radius;
+}
+
+void compose_frame(Window* w, const Rect& b, const Rect& clip) {
+    const int radius = dp(8), drop = dp(5), reach = dp(20);
+    const u32 line = w->nc_active ? 0x737373 : 0xA8A8A8;
+    const int strength = w->nc_active ? 66 : 35;
+    const Rect body = intersect(b, clip);
+    const Rect center{b.left + radius, b.top + radius, b.right - radius, b.bottom - radius};
+    if (!body.empty() && body.top >= center.top && body.bottom <= center.bottom &&
+        clip.left > b.left && clip.right < b.right) {
+        opaque_window(w, body);
+        return;
+    }
+
+    // Save only the tiny patches of background needed by the antialiased
+    // corners. The client, glass and DirectComposition use their usual paths.
+    std::vector<u32> corners;
+    if (!body.empty()) {
+        for (int y = body.top; y < body.bottom; ++y) {
+            if (y >= center.top && y < center.bottom) continue;
+            const u32* row = frame_pixels() + size_t(y) * g_to.w;
+            for (int x = body.left; x < std::min(body.right, center.left); ++x) corners.push_back(row[x]);
+            for (int x = std::max(body.left, center.right); x < body.right; ++x) corners.push_back(row[x]);
+        }
+        opaque_window(w, body);
+    }
+    size_t at = 0;
+    for (int y = clip.top; y < clip.bottom; ++y) {
+        u32* row = frame_pixels() + size_t(y) * g_to.w;
+        const bool middle = y >= center.top && y < center.bottom;
+        for (int x = clip.left; x < clip.right; ++x) {
+            if (y > b.top && y < b.bottom - 1 && x >= center.left && x < center.right) {
+                x = center.right - 1;
+                continue;
+            }
+            bool inside = x >= b.left && x < b.right && y >= b.top && y < b.bottom;
+            bool corner = inside && !middle && (x < center.left || x >= center.right);
+            if (inside && !corner) {
+                if (x == b.left || x == b.right - 1 || y == b.top || y == b.bottom - 1) row[x] = line;
+                continue;
+            }
+            u32 back = corner ? corners[at++] : row[x];
+            float fade = std::clamp(1.f - frame_distance(b, x, y - drop, radius) / reach, 0.f, 1.f);
+            back = mix(0, back, u32(strength * fade * fade));
+            if (!corner) {
+                row[x] = back;
+                continue;
+            }
+            float d = frame_distance(b, x, y, radius);
+            u32 edge = mix(line, back, u32(255 * std::clamp(0.5f - d, 0.f, 1.f)));
+            row[x] = mix(row[x], edge, u32(255 * std::clamp(-0.5f - d, 0.f, 1.f)));
+        }
+    }
+}
+
+u64 g_waits = 0;  // when a window below is shown however it looks, 0 without one
+
+// A window that is all the program's own appears with the program's first picture, as DWM does it: a white one flashed up before
+// ShareX's and PotPlayer's. One that takes longer than a second is shown without.
+bool awaits_picture(Window* w) {
+    constexpr u64 kDrawn = 1, kLongest = 1000;
+    if (w->blank_until == kDrawn || w->layered || w->overlays || has_layers(w) || w->own_picture || (w->style() & WS_CAPTION) == WS_CAPTION) return false;
+    const bool bare = w->no_bitmap();
+    if (bare && shm_untouched(w->surf, u64(w->surf_w) * w->surf_h * 4)) return true;
+    const u64 now = now_ms();
+    // One without a surface of its own (WS_EX_NOREDIRECTIONBITMAP) has nothing to show before that, however long it takes.
+    if (!w->blank_until) w->blank_until = bare ? ~0ull : now + kLongest;
+    bool blank = now < w->blank_until;
+    for (i32 y = 0; blank && y < w->surf_h; y += 8) {
+        const u32* row = w->surf + size_t(y) * w->surf_w;
+        blank = std::all_of(row, row + w->surf_w, [&](u32 c) { return c == kUndrawn || (bare && !c); });  // it may have had a caption before
+    }
+    if (!blank) w->blank_until = kDrawn;
+    else if (w->blank_until != ~0ull) g_waits = g_waits ? std::min(g_waits, w->blank_until) : w->blank_until;
+    return blank;
+}
+
 void compose(const Rect& dirty) {
     Rects left{dirty};
-    struct Later { Window* w; Rects r; };
+    struct Later { Window* w; Rects r; Rect frame; };
     std::vector<Later> later;
     if (ready()) {
         for (Window* w = desktop()->first_child(); w && !left.empty(); w = w->next()) {
             if (!w->visible() || !w->surf || w->destroying || view_of(w) != g_to.view) continue;
             if (w->layered && !(w->layered & 8)) continue;  // not told how to look yet
+            if (awaits_picture(w)) continue;
+            if (Rect b = visible_frame(w); !b.empty()) {
+                Rects area = intersect_with(left, shadow_bounds(b));
+                if (area.empty()) continue;
+                later.push_back({w, std::move(area), b});
+                // Leave the background available beneath the corners and shadow.
+                subtract(left, Rect{b.left, b.top + dp(8), b.right, b.bottom - dp(8)});
+                continue;
+            }
+            if (!w->layered && !see_through(w) && !g_to.view)
+                for (int side : {0, 1})
+                    if (const Rect beside = beside_maximized(w, side); !beside.empty())
+                        for (const Rect& r : intersect_with(left, beside)) {
+                            extend(w, r, side);
+                            subtract(left, r);
+                        }
             Rects mine = intersect_with(left, w->rect());
             if (mine.empty()) continue;
             if (w->has_shape) mine = intersect_all(mine, shifted(Rects(w->shape.begin(), w->shape.end()), w->rect().left, w->rect().top));
-            if ((w->layered & ~0x88 && !((w->layered & 7) == 2 && w->alpha == 255)) || see_through(w)) {
-                later.push_back({w, mine});
+            if ((w->layered & ~0x88 && !((w->layered & 7) == 2 && w->alpha == 255)) || see_through(w) || visuals_alone(w)) {
+                later.push_back({w, mine, {}});
                 continue;
             }
             for (const Rect& r : mine) {
-                copy_window(w, r);
-                show_glass(w, r);
-                if (w->overlays) lay_over(w, r);
+                opaque_window(w, r);
                 subtract(left, r);
             }
         }
@@ -322,7 +687,15 @@ void compose(const Rect& dirty) {
         }
     for (size_t i = later.size(); i-- > 0;)
         for (const Rect& r : later[i].r) {
-            blend_window(later[i].w, r);
+            if (!later[i].frame.empty()) {
+                compose_frame(later[i].w, later[i].frame, r);
+                continue;
+            }
+            if (has_layers(later[i].w)) {
+                show_layers(later[i].w, r);
+                continue;
+            }
+            if (!visuals_alone(later[i].w)) blend_window(later[i].w, r);
             if (later[i].w->overlays) lay_over(later[i].w, r);
         }
     if (ready()) draw_caret(frame_pixels(), g_to.w, g_to.h, dirty);
@@ -374,11 +747,13 @@ struct Outside {
     struct Known {
         bool minimized;
         sstring title;
+        u32 api = 0;  // what its program draws with: 0 none known, 1 Direct3D, 2 OpenGL, 3 Vulkan
     };
-    u32 clip = 0;
+    u32 clip = 0, notify_seq = 0;
     i32 count = -1;
     bool records = false, shell = false;
     std::map<u64, Known> windows;
+    std::map<std::pair<u64, u32>, u32> trays;
     void look(std::vector<std::string>& out) {
         if (!ready()) return;
         if (session_has(SLOT_CLIPBOARD) && clipboard_sequence() != clip) {
@@ -389,10 +764,21 @@ struct Outside {
         }
         i32 n = 0;
         std::map<u64, Known> now;
+        std::vector<GpuProcessStats> procs;
+        bool procsRead = false;
+        auto api_of = [&](u32 pid) -> u32 {
+            if (!procsRead) {
+                procs = gpu_stats_snapshot();
+                procsRead = true;
+            }
+            for (const GpuProcessStats& p : procs)
+                if (p.pid == pid) return p.api;
+            return 0;
+        };
         for (Window* w = desktop()->first_child(); w; w = w->next()) {
             if (w->visible() && !w->server_proc && w->rect().width() > 1) ++n;
             if (!main_window(w)) continue;
-            Known k{(w->style() & WS_MINIMIZE) != 0, w->text};
+            Known k{(w->style() & WS_MINIMIZE) != 0, w->text, api_of(w->pid)};
             auto old = windows.find(w->hwnd);
             if (old == windows.end() || old->second.minimized != k.minimized || old->second.title != k.title) {
                 std::u16string title = w->title(), program = str(w->program);
@@ -401,6 +787,7 @@ struct Outside {
                     if (ch < 0x20) ch = u' ';
                 out.push_back(numbers('l', {static_cast<i32>(w->hwnd), k.minimized}) + "\t" + cp_from_utf16(65001, program) + "\t" + cp_from_utf16(65001, title));
             }
+            if (old == windows.end() || old->second.api != k.api) out.push_back(numbers('A', {static_cast<i32>(w->hwnd), static_cast<i32>(k.api)}));
             now.emplace(w->hwnd, std::move(k));
         }
         for (auto& [h, k] : windows)
@@ -417,6 +804,45 @@ struct Outside {
         if (g_records && !records) {
             records = true;
             out.push_back(numbers('a', {1}));
+        }
+        Display& d = display();
+        for (u32 i = 0; i < d.tray_count;) {
+            if (!window(d.tray[i].hwnd)) {
+                for (u32 j = i + 1; j < d.tray_count; ++j) d.tray[j - 1] = d.tray[j];
+                --d.tray_count;
+            } else {
+                ++i;
+            }
+        }
+        std::map<std::pair<u64, u32>, u32> seen_trays;
+        for (u32 i = 0; i < d.tray_count; ++i) {
+            const TrayIcon& t = d.tray[i];
+            if (t.hidden) continue;
+            const std::pair<u64, u32> key{t.hwnd, t.id};
+            seen_trays.emplace(key, t.seq);
+            auto old = trays.find(key);
+            if (old != trays.end() && old->second == t.seq) continue;
+            std::vector<u32> px;
+            i32 size = t.icon ? icon_pixels(t.icon, px) : 0;
+            if (!size)
+                if (Window* tw = window(t.hwnd))
+                    for (u64 ic : {tw->icon, tw->cls ? tw->cls->icon : 0, tw->icon_small, tw->cls ? tw->cls->icon_small : 0})
+                        if (ic && !size) size = icon_pixels(ic, px);
+            std::string line = "T " + std::to_string(t.hwnd) + " " + std::to_string(t.id) + " " + std::to_string(size) + " ";
+            static const char kHex[] = "0123456789abcdef";
+            for (u32 v : px)
+                for (int sh = 28; sh >= 0; sh -= 4) line += kHex[v >> sh & 15];
+            line += '\t';
+            line += t.tip;
+            out.push_back(std::move(line));
+        }
+        for (auto& [key, seq] : trays)
+            if (!seen_trays.contains(key))
+                out.push_back("t " + std::to_string(key.first) + " " + std::to_string(key.second));
+        trays = std::move(seen_trays);
+        if (const u32 ns = display().notify_seq.load(); ns != notify_seq) {
+            notify_seq = ns;
+            out.push_back(std::string("N ") + display().notify_title + "\t" + display().notify_body);
         }
     }
 };
@@ -453,13 +879,18 @@ void look_at(Client& c, std::vector<std::string>& out) {
         c.touch_y = now.touch_y;
         out.push_back(numbers('g', {static_cast<i32>(c.touch), c.touch_x, c.touch_y}));
     }
-    if (u32 shape = cursor_shape(now.cursor); shape != c.shape) {
+    if (u32 shape = pointer_shape(); shape != c.shape) {
         c.shape = shape;
         out.push_back(numbers('q', {static_cast<i32>(shape)}));
     }
     if (const Rect r = cursor_clip(); std::memcmp(&r, &c.clip, sizeof r) != 0) {
         c.clip = r;
         out.push_back(numbers('k', {r.left, r.top, r.right, r.bottom}));
+    }
+    // The app takes the mouse from Android then, or gives it back, which ends a press: not while a button is down.
+    if (const bool held = pointer_held(); held != c.mouse_held && !now.buttons) {
+        c.mouse_held = held;
+        out.push_back(numbers('m', {held}));
     }
     if (now.x != c.seen_x || now.y != c.seen_y || now.buttons != c.seen_buttons) {
         c.seen_x = now.x;
@@ -496,7 +927,7 @@ void arrange(std::vector<std::shared_ptr<Client>>& all) {
         for (auto& c : all)  // nothing has drawn yet
             if (c->known && !c->view && c->fresh) {
                 c->fresh = false;
-                if (c->w > 0) resize_screen(c->w, c->h);
+                if (c->w > 0) own_screen(c->w, c->h, c->new_dpi.exchange(0));
                 g_w = screen_w(), g_h = screen_h();
                 send_frame(*c, kFrameFd, g_w, g_h);
             }
@@ -509,15 +940,21 @@ void arrange(std::vector<std::shared_ptr<Client>>& all) {
                 set_view(w, 0, 0);
     before = all;
     i32 sw = 0, sh = 0;
+    u32 dpi = 0;
     for (auto& c : all) {
         if (!c->known) continue;
         if (!c->view) {
             if (c->hidden || c->w <= 0) continue;
+            if (u32 next = c->new_dpi.exchange(0)) dpi = next;
         } else if (Window* w = window(c->view)) {
             // One that cannot be sized may need more.
             const bool fixed = !(w->style() & (WS_THICKFRAME | WS_MINIMIZE));
-            const i32 vw = std::min(kScreenMost, std::max(c->w, fixed ? w->rect().width() : 0));
-            const i32 vh = std::min(kScreenMost, std::max(c->h, fixed ? w->rect().height() : 0));
+            i32 vw = std::min(kScreenMost, std::max(c->w, fixed ? w->rect().width() : 0));
+            i32 vh = std::min(kScreenMost, std::max(c->h, fixed ? w->rect().height() : 0));
+            const i32 room_w = vw, room_h = vh;  // what it needs of the screen
+            // Or it wanted a screen of another size, and draws for that.
+            if (const Queue* q = display().mode_pid ? find_queue(w->tid) : nullptr; q && q->pid == display().mode_pid && c->w > 0)
+                vw = screen_w(), vh = screen_h();
             if (vw <= 0 || vh <= 0) continue;
             if (vw != c->frame_w || vh != c->frame_h || !c->frame) {
                 if (c->frame) munmap(c->frame, kFrameHeader + size_t(c->frame_w) * c->frame_h * 4);
@@ -539,8 +976,8 @@ void arrange(std::vector<std::shared_ptr<Client>>& all) {
             // All share one screen, which has room for what is seen. A program that is upright behind the desktop would
             // make that as high as it is wide.
             if (c->hidden) continue;
-            sw = std::max(sw, vw);
-            sh = std::max(sh, vh);
+            sw = std::max(sw, room_w);
+            sh = std::max(sh, room_h);
             continue;
         } else {
             continue;
@@ -548,7 +985,7 @@ void arrange(std::vector<std::shared_ptr<Client>>& all) {
         sw = std::max(sw, c->w);
         sh = std::max(sh, c->h);
     }
-    if (sw > 0 && sh > 0) resize_screen(std::min(sw, kScreenMost), std::min(sh, kScreenMost));
+    if (sw > 0 && sh > 0) own_screen(std::min(sw, kScreenMost), std::min(sh, kScreenMost), dpi);
     const bool other = g_w != screen_w() || g_h != screen_h();
     g_w = screen_w(), g_h = screen_h();
     for (auto& c : all) {
@@ -625,6 +1062,12 @@ bool signalled(const char16_t* event) {
     return cell && cell->state;
 }
 
+bool exists(const char16_t* object) {
+    std::lock_guard lk(wait_mutex());
+    ke::Guard g;
+    return ke::find_name(object);
+}
+
 // The desktop's process is a program like others, and can crash; Windows starts it again, too. Not when it fails at once.
 std::atomic<int> g_edge{0};  // what it was told last of the screen's round corners
 
@@ -652,17 +1095,20 @@ i64 now_us() {
     return i64{t.tv_sec} * 1000000 + t.tv_nsec / 1000;
 }
 
+volatile sig_atomic_t g_told_to_end;  // SIGTERM came: the display of the session has ended (linux/desktop)
+
 [[noreturn]] void compose_loop(bool write_file) {
     const char* path = write_file ? std::getenv("POCKETNT_SCREEN") : nullptr;
     auto* h = reinterpret_cast<FrameHeader*>(g_frame);
     u64 written = 0, last_reap = 0, last_drawn = 0;
-    pid_t loader = -1, lsass = -1, logon = -1;
+    pid_t loader = -1, lsass = -1, logon = -1, scheduler = -1, manager = -1, present = -1;
     bool unwritten = false;
     Outside outside;
     ShellKeeper keeper;
     Client* desk = nullptr;
     u64 front = 0;
     Rect unseen;
+    int shaking[4] = {};  // what it was told of the motors of game controllers
     int awake = -1;  // what the desktop's display was told of the screen
     SoundProcess sounds;
     ShmEvent* ev;
@@ -677,23 +1123,53 @@ i64 now_us() {
         std::vector<std::string> lines;
         std::vector<std::shared_ptr<Client>> all = clients();
         std::map<Client*, std::vector<std::string>> own;
-        bool seen_by_nobody = false;
+        bool seen_by_nobody = false, desktop_held = false, held = false;  // held: by a display that still copies
+        u64 blank = 0;  // for how many milliseconds nothing is to be drawn
         DrawnCaret* drawn = nullptr;  // on the desktop
         {
             UserGuard g;
             arrange(all);
-            std::swap(dirty, display().dirty);
+            if (u32 klid = std::exchange(display().keyboard_notice, 0u))
+                lines.push_back(numbers('L', {static_cast<i32>(klid), display().only_keyboard}));
+            if (g_waits && now_ms() >= g_waits) g_waits = 0, damage(Rect{0, 0, screen_w(), screen_h()});
+            // A window is about to paint itself for its new size, or after it has scrolled.
+            if (const u64 now = now_ms(); now < display().not_before) {
+                blank = display().not_before - now;
+            } else {
+                std::swap(dirty, display().dirty);
+                display().scroll_by = 0;
+            }
             dirty = intersect(dirty, Rect{0, 0, g_w, g_h});
             // Views first, then the screen: it is not composed while nobody looks.
             for (auto& c : all) {
                 if (!c->known) continue;
-                Rect part = c->view ? intersect(dirty, Rect{0, 0, c->frame_w, c->frame_h}) : dirty;
-                if (c->view && c->frame && !part.empty()) {
+                Rect part;
+                if (c->view) {
+                    const bool hidden = c->hidden;  // once: it can change at any time
+                    if (direct_in_use(c->view)) {
+                        // A Vulkan program of this window draws straight on the screen: nothing is composed here, and
+                        // the view does not hold up the desktop's frames.
+                        c->unseen = Rect{};
+                        c->away = hidden;
+                        hold(*c, Rect{});
+                    } else {
+                        // All of it when it is seen again: the screen can be smaller meanwhile, and what changes beyond it is not told.
+                        if (c->away && !hidden) c->unseen = Rect{0, 0, c->frame_w, c->frame_h};
+                        else c->unseen = unite(c->unseen, dirty);
+                        c->away = hidden;
+                        if (hidden) hold(*c, Rect{});
+                        else if (hold(*c, c->unseen)) held = true;
+                        else if (!blank) part = intersect(std::exchange(c->unseen, Rect{}), Rect{0, 0, c->frame_w, c->frame_h});
+                    }
+                } else if (hold(*c, unite(unseen, dirty))) {
+                    held = desktop_held = true;
+                }
+                if (c->frame && !part.empty()) {
                     g_to = {reinterpret_cast<u32*>(c->frame + kFrameHeader), c->frame_w, c->frame_h, c->view};
                     c->drawn.before(g_to.pixels, g_to.w, g_to.h, c->view, part);
                     compose(part);
                     if (c->drawn.after(g_to.pixels, g_to.w)) ev->notify_all();
-                    own[c.get()].push_back(numbers('d', {part.left, part.top, part.width(), part.height()}));
+                    own[c.get()].push_back(changed(*c, part));
                 }
                 look_at(*c, own[c.get()]);
                 if (!c->view) {
@@ -706,14 +1182,14 @@ i64 now_us() {
                     if (ready()) {
                         Queue* q = find_queue(foreground_thread());
                         Window* w = q && !display().front ? window(q->active) : nullptr;
-                        while (w && !main_window(w) && w->owner()) w = w->owner()->top();
+                        for (int guard = 0; w && !main_window(w) && w->owner() && guard < 64; ++guard) w = w->owner()->top();
                         u64 v = w && main_window(w) ? w->hwnd : 0;
                         if (v != front) lines.push_back(numbers(w && w->view_w ? 'u' : 'w', {static_cast<i32>(v)}));
                         front = v;
                     }
                 }
             }
-            if (seen_by_nobody && !display().reading) {
+            if ((seen_by_nobody && !display().reading) || desktop_held || blank) {
                 unseen = unite(unseen, dirty);
                 dirty = Rect{};
             } else {
@@ -723,6 +1199,11 @@ i64 now_us() {
             }
             g_to = {reinterpret_cast<u32*>(g_frame + kFrameHeader), g_w, g_h, 0};
             if (!dirty.empty()) {
+                if (ready()) {  // what is beside a maximized window goes with its last column
+                    const Rect work = work_area();
+                    if (dirty.left <= work.left + 1) dirty.left = 0;
+                    if (dirty.right >= work.right - 1) dirty.right = g_w;
+                }
                 if (drawn) drawn->before(g_to.pixels, g_w, g_h, 0, dirty);
                 compose(dirty);
                 if (drawn && drawn->after(g_to.pixels, g_w)) ev->notify_all();  // to be told of
@@ -737,12 +1218,19 @@ i64 now_us() {
             h->frames.fetch_add(1, std::memory_order_release);
             // Not to one that does not know the frame's size yet.
             for (auto& c : all)
-                if (c->known && !c->view && !c->fresh) say(*c, numbers('d', {dirty.left, dirty.top, dirty.width(), dirty.height()}));
+                if (c->known && !c->view && !c->fresh) say(*c, changed(*c, dirty));
             unwritten = true;
         }
         if (const int needed = (power_required(now_ms()) & kDisplayRequired) != 0; desk && needed != awake) {
             lines.push_back(numbers('y', {needed}));
             awake = needed;
+        }
+        for (int i = 0; i < 4; ++i) {
+            u8 strong = 0, weak = 0;
+            pad_motors(i, strong, weak);
+            if (shaking[i] == (strong | weak << 8)) continue;
+            shaking[i] = strong | weak << 8;
+            lines.push_back(numbers('j', {i, strong, weak}));
         }
         for (auto& l : lines) say(l);
         if (display().said) {
@@ -755,6 +1243,10 @@ i64 now_us() {
             ke::kill_all();
             _exit(0);
         }
+        if (g_told_to_end) {  // from outside: at once, with all programs
+            ke::kill_all();
+            _exit(0);
+        }
         u64 t = now_ms();
         if (path && unwritten && t - written >= 200) {
             write_bmp(path);
@@ -762,7 +1254,7 @@ i64 now_us() {
             unwritten = false;
         }
         if (!dirty.empty()) last_drawn = t;
-        const bool asleep = !all.empty() && std::all_of(all.begin(), all.end(), [](auto& c) { return c->hidden; }) && !sounds.playing() &&
+        const bool asleep = !all.empty() && std::all_of(all.begin(), all.end(), [](auto& c) { return c->hidden.load(); }) && !sounds.playing() &&
                             display().services == 3 && t - last_drawn >= 2000;
         g_time_step = asleep ? kTimeUnseen : t - last_drawn < 2000 ? kTimeBusy : kTimeIdle;
         if (t - last_reap >= (asleep ? 2000 : 500)) {
@@ -797,6 +1289,9 @@ i64 now_us() {
                 display().services = 3;
                 logon = run_program("r\t--no-console\t--system\tpntshell.exe\tlogon", true);
                 run_program("r\t--no-console\t--system\tservices.exe", true);
+                // Our desktop asks for this service as it comes up, and sleeps for half a second if it does not run by then. It cannot start
+                // it in time itself: programs are held back until the automatic services run (nt/sync.cpp).
+                if (exists(u"\\Sessions\\1\\BaseNamedObjects\\PocketNT.Shell")) run_program("r\t--no-console\t--system\tsc.exe\tstart\tAppinfo", true);
             }
         }
         sounds.look(t);
@@ -808,6 +1303,44 @@ i64 now_us() {
         if (display().workstation == 1 && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {
             display().workstation = 2;
             run_program("r\t--no-console\t--system\tsc.exe\tstart\tLanmanWorkstation", true);
+        }
+        // Who had such a program before most likely starts one again, and then it is to be there for the first one.
+        if (static bool looked = false; !looked && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {
+            looked = true;
+            if (has_translations()) want_translations();
+        }
+        if (display().translations == 1 && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {
+            display().translations = 2;
+            make_folders(u"\\??\\C:\\Windows\\XtaCache");  // it makes none, and ends without
+            run_program("r\t--no-console\t--system\tsc.exe\tstart\tXtaCache", true);
+        }
+        if (display().triggered && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {
+            run_program("r\t--no-console\t--system\tsc.exe\tstart\t" + narrow(display().service), true);
+            display().triggered = 0;
+        }
+        if (display().scheduler == 1 && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {
+            display().scheduler = 2;
+            scheduler = run_program("r\t--no-console\t--system\tnet.exe\tstart\tSchedule", true);  // ends when the service runs
+        }
+        if (display().sign_in == 1 && display().services == 3 && signalled(u"\\BaseNamedObjects\\SC_AutoStartComplete")) {
+            display().sign_in = 2;
+            manager = run_program("r\t--no-console\t--system\tnet.exe\tstart\tUserManager", true);  // ends when the service runs
+        }
+        if (display().sign_in == 2 && (manager <= 0 || kill(manager, 0) != 0)) {
+            manager = -1;
+            display().sign_in = 3;
+        }
+        if (display().user_manager == 1) {
+            display().user_manager = 2;
+            present = run_program("r\t--no-console\t--system\tpntshell.exe\tpresent", true);
+        } else if (present > 0 && kill(present, 0) != 0) {
+            present = -1;
+            u32 told = 2;
+            display().user_manager.compare_exchange_strong(told, 0);
+        }
+        if (scheduler > 0 && kill(scheduler, 0) != 0) {
+            scheduler = -1;
+            display().scheduler = 3;
         }
         if (logon > 0 && kill(logon, 0) != 0) {
             logon = -1;
@@ -823,7 +1356,9 @@ i64 now_us() {
         }
         // At most about 120 frames a second. What composing took is part of the time, but programs always get a moment to draw.
         if (!dirty.empty()) ::usleep(static_cast<useconds_t>(std::clamp<i64>(8000 - (now_us() - began), 1000, 8000)));
-        ev->wait(seen, display().theme == 2 || display().services == 2 || logon > 0 ? 10 : unwritten && path ? 50 : asleep ? 1000 : 250);
+        else if (held) ::usleep(1000);  // not at once again for each thing that a program draws
+        const u64 most = display().theme == 2 || display().services == 2 || logon > 0 || scheduler > 0 || manager > 0 || present > 0 ? 10 : unwritten && path ? 50 : asleep ? 1000 : 250;
+        ev->wait(seen, blank ? std::min(blank, most) : most);
     }
 }
 
@@ -857,6 +1392,34 @@ pid_t run_program(const std::string& line, bool service) {
 
 void take_line(const std::string& line, Client* from = nullptr) {
     if (line.empty()) return;
+    if (line[0] == 'T' && line.size() == 1) {  // the task manager asks for the processes
+        const std::string rows = task_rows();
+        for (size_t at = 0; at < rows.size();) {
+            size_t end = std::min(rows.size(), at + 3000);
+            if (end < rows.size()) {
+                const size_t cut = rows.rfind(';', end);
+                if (cut != std::string::npos && cut >= at) end = cut + 1;
+            }
+            std::string part = rows.substr(at, end - at);
+            if (!part.empty() && part.back() == ';') part.pop_back();
+            tell_display("tasks-list " + part);
+            at = end;
+        }
+        tell_display("tasks-list end");
+        return;
+    }
+    if (line[0] == 'K') {  // the task manager ends a process
+        const u32 pid = static_cast<u32>(std::strtoul(line.c_str() + 1, nullptr, 10));
+        if (pid) {
+            ke::Guard g;
+            for (ke::Cell* c : ke::processes())
+                if (c->pid == pid) {
+                    kill_process(c->host_pid);
+                    break;
+                }
+        }
+        return;
+    }
     if (line[0] == 'r') {
         int edge = 0;
         if (std::sscanf(line.c_str(), "r\tpntshell.exe\tedge\t%d", &edge) == 1) g_edge = edge;
@@ -864,22 +1427,26 @@ void take_line(const std::string& line, Client* from = nullptr) {
         return;
     }
     if (line[0] == 'z' || line[0] == 'v') {
+        unsigned long long hwnd = 0;
+        i32 w = 0, h = 0;
+        unsigned dpi = 0;
+        if (line[0] == 'z') {
+            if (std::sscanf(line.c_str(), "z %d %d %u", &w, &h, &dpi) < 2) return;
+            if (dpi < 96 || dpi > 480) dpi = 0;
+        } else if (!from || std::sscanf(line.c_str(), "v %llu %d %d", &hwnd, &w, &h) != 3) return;
         if (!from) {  // for tests
-            i32 w = 0, h = 0;
             UserGuard g;
-            if (std::sscanf(line.c_str(), "z %d %d", &w, &h) == 2 && w >= 200 && h >= 200) resize_screen(std::min(w, kScreenMost), std::min(h, kScreenMost));
+            if (w >= 200 && h >= 200) own_screen(std::min(w, kScreenMost), std::min(h, kScreenMost), dpi);
             g_w = screen_w(), g_h = screen_h();
             return;
         }
-        unsigned long long hwnd = 0;
-        i32 w = 0, h = 0;
-        if (line[0] == 'z' ? std::sscanf(line.c_str(), "z %d %d", &w, &h) != 2 : std::sscanf(line.c_str(), "v %llu %d %d", &hwnd, &w, &h) != 3) return;
         {
             std::lock_guard lk(g_clients_mu);
             from->hidden = w <= 0 || h <= 0;
             if (!from->hidden) {
                 from->w = std::clamp(w, 200, kScreenMost);
                 from->h = std::clamp(h, 200, kScreenMost);
+                if (dpi) from->new_dpi = dpi;
             }
             from->view = hwnd;
             if (!from->known) from->known = from->fresh = true;
@@ -887,10 +1454,38 @@ void take_line(const std::string& line, Client* from = nullptr) {
         display().ev.notify_all();
         return;
     }
-    if (from && line[0] == 'B') {
+    if (from && line[0] == 'g') {
+        ++from->copied;
+        if (from->held) display().ev.notify_all();
+        return;
+    }
+    if (from && line[0] == 'D') {  // direct present: the Android buffer of this slot was shown and can be drawn into again
+        const int slot = std::atoi(line.c_str() + 1);
+        std::lock_guard lk(g_direct_mu);
+        if (auto it = g_direct.find(from->view); it != g_direct.end()) {
+            auto& v = *it->second;
+            if (slot >= 0 && slot < static_cast<int>(v.count) && slot < 8) v.busy[slot] = false;
+            else for (u32 i = 0; i < v.count && i < 8; ++i) v.busy[i] = false;  // failed: let them all go
+            v.shown = slot;
+            g_direct_cv.notify_all();
+        }
+        return;
+    }
+    if (from && line[0] == 'F') {  // direct present: the app could not open the buffers, the window draws again
+        direct_end(from->view);
+        return;
+    }
+    if (line[0] == 'j') return input_line(line);  // a controller is there before the desktop is
+    if (line[0] == 'N') {
+        std::thread([network = std::strtoull(line.c_str() + 1, nullptr, 10)] { network_changed(network); }).detach();  // it waits for a service
+        return;
+    }
+    if (line[0] == 'B') {
         unsigned state;
-        if (std::sscanf(line.c_str(), "B %u", &state) == 1 && state < 4096 && (state & 255) <= 100)
+        if (std::sscanf(line.c_str(), "B %u", &state) == 1 && state < 4096 && (state & 255) <= 100) {
             display().battery = state;
+            power_changed();
+        }
         return;
     }
     if (from && line[0] == 'o') {
@@ -1027,6 +1622,170 @@ void accept_all(int listener) {
 
 }  // namespace
 
+// POCKETNT_SHARED: a folder whose files the computer around this Linux has in its memory as well (macos/).
+int frame_memory() {
+    const char* folder = std::getenv("POCKETNT_SHARED");
+    if (!folder || !*folder) return static_cast<int>(syscall(SYS_memfd_create, "pocketnt-frame", 0));
+    const std::string path = std::string(folder) + "/frame." + std::to_string(getpid());
+    return ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+}
+
+
+// ---- direct present: what a GPU backend calls (driver/vulkan through direct_serve; driver/gl in this process) ----
+//
+// `owner` is kDirectVulkan or kDirectOpenGL: configure() fails while the other backend owns the window, so it
+// presents through the window instead.
+
+namespace {
+
+bool direct_available(u64 hwnd) {
+    std::lock_guard lk(g_direct_mu);
+    auto it = g_direct.find(hwnd);
+    return it != g_direct.end() && it->second->fd >= 0 && !it->second->active;
+}
+
+bool direct_configure(u64 hwnd, u32 w, u32 h, u32 count, void** out, u32 owner) {
+    if (!count || count > 8 || !w || !h || !out) return false;
+    std::lock_guard lk(g_direct_mu);
+    auto it = g_direct.find(hwnd);
+    if (it == g_direct.end() || it->second->fd < 0 || it->second->active) return false;
+    const auto v = it->second;
+    AHardwareBuffer_Desc desc{};
+    desc.width = w;
+    desc.height = h;
+    desc.layers = 1;
+    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    desc.usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+    for (u32 i = 0; i < count; ++i) {
+        AHardwareBuffer* b = nullptr;
+        if (AHardwareBuffer_allocate(&desc, &b) != 0 || !b) {
+            for (u32 j = 0; j < i; ++j) AHardwareBuffer_release(static_cast<AHardwareBuffer*>(v->buffers[j]));
+            std::memset(v->buffers, 0, sizeof v->buffers);
+            return false;
+        }
+        v->buffers[i] = b;
+        v->busy[i] = false;
+    }
+    v->count = count;
+    v->shown = -1;
+    v->owner = owner;
+    v->active = true;
+    for (u32 i = 0; i < count; ++i) out[i] = v->buffers[i];
+    direct_tell(hwnd, numbers('C', {static_cast<i32>(w), static_cast<i32>(h), static_cast<i32>(count)}));
+    direct_tell(hwnd, "G 1");
+    logf("[session] %s direct present of window %llx: %ux%u, %u Android buffers", owner == kDirectOpenGL ? "OpenGL" : "Vulkan",
+         static_cast<unsigned long long>(hwnd), w, h, count);
+    return true;
+}
+
+u32 direct_acquire(u64 hwnd, u32 count, u32 from, u32 owner) {
+    std::unique_lock lk(g_direct_mu);
+    auto it = g_direct.find(hwnd);
+    if (it == g_direct.end() || !it->second->active || it->second->owner != owner) return ~0u;
+    const auto v = it->second;
+    auto pick = [&]() -> u32 {
+        for (u32 i = 0; i < count; ++i) {
+            const u32 idx = (from + i) % count;
+            if (idx < v->count && !v->busy[idx]) {
+                v->busy[idx] = true;
+                return idx;
+            }
+        }
+        return ~0u;
+    };
+    u32 idx = pick();
+    if (idx != ~0u) return idx;
+    // Every buffer is still on its way to the screen: wait a little for the app to let one go (D <slot>).
+    const i64 deadline = now_ms() + 250;
+    while (idx == ~0u) {
+        const i64 left = deadline - now_ms();
+        if (left <= 0) break;
+        g_direct_cv.wait_for(lk, std::chrono::milliseconds(std::min<i64>(left, 50)));
+        idx = pick();
+    }
+    return idx;
+}
+
+bool direct_present(u64 hwnd, u32 slot, u32 owner) {
+    std::lock_guard lk(g_direct_mu);
+    auto it = g_direct.find(hwnd);
+    if (it == g_direct.end() || !it->second->active || it->second->owner != owner || slot >= it->second->count || !it->second->buffers[slot]) return false;
+    const auto v = it->second;
+    // The Android buffer goes first, then the line that says to show it: the app takes them in that order. The call
+    // returns at once: the buffer stays busy until the app says D <slot>, so the next frame draws into another one.
+    if (v->fd < 0 || AHardwareBuffer_sendHandleToUnixSocket(static_cast<AHardwareBuffer*>(v->buffers[slot]), v->fd) != 0) return false;
+    v->shown = -1;
+    direct_tell(hwnd, numbers('Q', {static_cast<i32>(slot)}));
+    return true;
+}
+
+}  // namespace
+
+extern "C" bool pntvk_direct_available(u64 hwnd) { return direct_available(hwnd); }
+extern "C" bool pntvk_direct_configure(u64 hwnd, u32 w, u32 h, u32 count, void** out) { return direct_configure(hwnd, w, h, count, out, kDirectVulkan); }
+extern "C" u32 pntvk_direct_acquire(u64 hwnd, u32 count, u32 from) { return direct_acquire(hwnd, count, from, kDirectVulkan); }
+extern "C" bool pntvk_direct_present(u64 hwnd, u32 slot) { return direct_present(hwnd, slot, kDirectVulkan); }
+extern "C" void pntvk_direct_release(u64 hwnd) { direct_end(hwnd, -1, kDirectVulkan); }
+
+// The OpenGL backend (driver/gl) uses the same path. If Vulkan owns the window, these fail and OpenGL draws
+// through the window; if OpenGL owns it, Vulkan does the same.
+extern "C" bool pntgl_direct_available(u64 hwnd) { return direct_available(hwnd); }
+extern "C" bool pntgl_direct_configure(u64 hwnd, u32 w, u32 h, u32 count, void** out) { return direct_configure(hwnd, w, h, count, out, kDirectOpenGL); }
+extern "C" u32 pntgl_direct_acquire(u64 hwnd, u32 count, u32 from) { return direct_acquire(hwnd, count, from, kDirectOpenGL); }
+extern "C" bool pntgl_direct_present(u64 hwnd, u32 slot) { return direct_present(hwnd, slot, kDirectOpenGL); }
+extern "C" void pntgl_direct_release(u64 hwnd) { direct_end(hwnd, -1, kDirectOpenGL); }
+
+// Serves the Vulkan daemon's direct present requests on its socket (kDirectFd).
+void direct_serve(int fd) {
+    for (;;) {
+        DirectMsg m{};
+        const ssize_t n = ::recv(fd, &m, sizeof m, 0);
+        if (n != static_cast<ssize_t>(sizeof m)) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        DirectReply rep{0, 0};
+        switch (static_cast<DirectOp>(m.op)) {
+        case DirectOp::Configure: {
+            void* bufs[8] = {};
+            if (direct_configure(m.hwnd, m.a, m.b, m.c, bufs, kDirectVulkan)) {
+                rep.ok = 1;
+                rep.value = m.c;
+                if (::send(fd, &rep, sizeof rep, MSG_NOSIGNAL) != sizeof rep) {
+                    direct_end(m.hwnd, -1, kDirectVulkan);
+                    break;
+                }
+                rep.ok = 1;  // sent already
+                for (u32 i = 0; i < m.c; ++i)
+                    if (AHardwareBuffer_sendHandleToUnixSocket(static_cast<AHardwareBuffer*>(bufs[i]), fd) != 0) {
+                        direct_end(m.hwnd, -1, kDirectVulkan);
+                        break;
+                    }
+                continue;
+            }
+            break;
+        }
+        case DirectOp::Acquire: {
+            const u32 slot = direct_acquire(m.hwnd, m.a, m.b, kDirectVulkan);
+            rep.ok = slot != ~0u;
+            rep.value = slot;
+            break;
+        }
+        case DirectOp::Present:
+            rep.ok = direct_present(m.hwnd, m.a, kDirectVulkan) ? 1 : 0;
+            break;
+        case DirectOp::Release:
+            direct_end(m.hwnd, -1, kDirectVulkan);
+            rep.ok = 1;
+            break;
+        default:
+            break;
+        }
+        if (::send(fd, &rep, sizeof rep, MSG_NOSIGNAL) != sizeof rep) break;
+    }
+    ::close(fd);
+}
+
 bool want_services() {
     if (fcntl(kLivenessFd, F_GETFD) < 0) return false;
     u32 none = 0;
@@ -1037,6 +1796,51 @@ bool want_services() {
 void want_workstation() {
     u32 none = 0;
     if (display().workstation.compare_exchange_strong(none, 1)) display().ev.notify_all();
+}
+
+bool want_scheduler() {
+    u32 none = 0;
+    if (display().scheduler.compare_exchange_strong(none, 1)) display().ev.notify_all();
+    return display().scheduler == 3;
+}
+
+void want_service(const std::u16string& name) {
+    if (name.empty() || name.size() >= std::size(display().service) || name.find(u'\t') != std::u16string::npos) return;
+    for (int tries = 0; tries < 200; ++tries, ::usleep(5000)) {
+        UserGuard g;
+        if (display().triggered) continue;  // another one is about to start
+        std::memcpy(display().service, name.c_str(), name.size() * 2 + 2);
+        display().triggered = 1;
+        display().ev.notify_all();
+        return;
+    }
+}
+
+void user_manager_starts() {
+    display().user_manager = 1;
+    display().ev.notify_all();
+}
+bool user_manager_ready() { return !display().user_manager; }
+bool want_user_manager() {
+    u32 none = 0;
+    if (display().sign_in.compare_exchange_strong(none, 1)) display().ev.notify_all();
+    return display().sign_in == 3;
+}
+
+// Whether the translator kept anything of a program in an earlier session.
+bool has_translations() {
+    ResolvedPath at;
+    if (!nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\XtaCache", at)) || !at.exists) return false;
+    DIR* d = opendir(at.host.c_str());
+    bool any = false;
+    while (dirent* e = d && !any ? readdir(d) : nullptr) any = e->d_name[0] != '.';
+    if (d) closedir(d);
+    return any;
+}
+
+void want_translations() {
+    u32 none = 0;
+    if (display().translations.compare_exchange_strong(none, 1)) display().ev.notify_all();
 }
 
 void want_event_log() {
@@ -1063,6 +1867,10 @@ void end_session(bool restart) {
     display().ev.notify_all();
 }
 
+bool on_desktop() {
+    static const bool on = std::getenv("POCKETNT_DESKTOP_HOST") != nullptr;
+    return on;
+}
 bool theme_loader() { return std::getenv("POCKETNT_THEME_LOADER") != nullptr; }
 
 void want_theme() {
@@ -1110,6 +1918,20 @@ void host_main(int liveness, int liveness_write, int w, int h, const std::string
         if (s < 0 || ::bind(s, reinterpret_cast<sockaddr*>(&a), len) != 0 || ::listen(s, 4) != 0)
             fatal("session socket %s: %s", socket.c_str(), strerror(errno));
         std::thread(accept_all, s).detach();
+        // Direct present: where the app's surface helper connects (app/jni/direct).
+        const std::string dname = socket + ".direct";
+        int d = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_un da{};
+        da.sun_family = AF_UNIX;
+        std::strncpy(da.sun_path + 1, dname.c_str(), sizeof da.sun_path - 2);
+        socklen_t dlen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + std::min(dname.size(), sizeof da.sun_path - 2));
+        if (d < 0 || ::bind(d, reinterpret_cast<sockaddr*>(&da), dlen) != 0 || ::listen(d, 4) != 0)
+            logf("[session] direct socket %s: %s", dname.c_str(), strerror(errno));
+        else
+            std::thread(accept_direct, d).detach();
+        static ShmEvent* ev;
+        ev = &display().ev;
+        signal(SIGTERM, [](int) { g_told_to_end = true, ev->notify_all(); });
         compose_loop(false);
     }
     if (const char* in = std::getenv("POCKETNT_INPUT")) std::thread(follow_input_file, std::string(in)).detach();

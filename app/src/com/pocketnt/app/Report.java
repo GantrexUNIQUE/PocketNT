@@ -13,11 +13,16 @@ import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.MediaStore;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
+import android.view.inputmethod.EditorInfo;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -37,6 +42,7 @@ import java.nio.file.Files;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * What somebody else needs to know to find a mistake on this phone: the phone, its GPU, how Windows started and ended, and
@@ -47,7 +53,6 @@ import java.util.Map;
 final class Report {
     private static final String NEW_ISSUE = "https://github.com/everettjf/PocketNT/issues/new";
     private static final int HEAD = 6000, KEY = 12000, TAIL = 14000;  // of the log; GitHub takes 65536 characters
-    private static final int MOST = 3 << 20;  // of a log in the file, from its beginning and from its end; GitHub takes 25 MB
     private static final String FOLDER = WindowsImage.FOLDER;
     private static final int MAX_KEY_ENTRIES = 256;
 
@@ -74,11 +79,7 @@ final class Report {
         new AlertDialog.Builder(a).setTitle(R.string.report_title).setView(s)
                 .setPositiveButton(R.string.report_github, (d, w) -> save(a, report, (file, name) -> {
                     a.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("PocketNT", "```\n" + report + "\n```"));
-                    if (file == null) Toast.makeText(a, R.string.report_copied, Toast.LENGTH_LONG).show();
-                    if (file == null) Help.open(a, form(a));
-                    else new AlertDialog.Builder(a).setTitle(R.string.report_saved).setMessage(a.getString(R.string.report_attach, FOLDER + "/" + name))
-                            .setPositiveButton(R.string.report_open, (e, x) -> Help.open(a, form(a)))
-                            .setNegativeButton(R.string.close, null).show();
+                    title(a, file == null ? a.getString(R.string.report_copied) : a.getString(R.string.report_attach, FOLDER + "/" + name));
                 }))
                 .setNeutralButton(R.string.report_share, (d, w) -> save(a, report, (file, name) -> {
                     Intent i = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_SUBJECT, "PocketNT");
@@ -88,6 +89,35 @@ final class Report {
                     a.startActivity(Intent.createChooser(i, null));
                 }))
                 .setNegativeButton(R.string.close, null).show();
+    }
+
+    /** Asks for the title of the report, since most came without one, and opens the form that fits. */
+    private static void title(Activity a, String message) {
+        int pad = Math.round(24 * a.getResources().getDisplayMetrics().density);
+        EditText what = new EditText(a);
+        what.setHint(R.string.report_example);
+        what.setContentDescription(a.getString(R.string.report_what));
+        what.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        what.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        what.setFilters(new InputFilter[]{new InputFilter.LengthFilter(100)});
+        CheckBox program = new CheckBox(a);
+        program.setText(R.string.report_program);
+        TextView about = new TextView(a);
+        about.setText(message);
+        about.setPadding(0, pad / 2, 0, 0);
+        LinearLayout all = new LinearLayout(a);
+        all.setOrientation(LinearLayout.VERTICAL);
+        all.setPadding(pad, pad / 4, pad, 0);
+        all.addView(what);
+        all.addView(program);
+        all.addView(about);
+        ScrollView s = new ScrollView(a);
+        s.addView(all);
+        AlertDialog d = new AlertDialog.Builder(a).setTitle(R.string.report_what).setView(s)
+                .setPositiveButton(R.string.report_open, (e, x) -> Help.browse(a, form(a, what.getText().toString().trim(), program.isChecked())))
+                .setNegativeButton(R.string.close, null).create();
+        d.setCanceledOnTouchOutside(false);
+        d.show();
     }
 
     // ---- The file ----
@@ -130,12 +160,18 @@ final class Report {
             for (int i = 0; i < Kernel.LOGS; i++) {
                 if (!kernel.log(i).isFile()) continue;
                 out.write("\n\n======== Windows, " + (i == 0 ? "the last start" : "started " + i + " before that") + " ========\n");
-                copy(new FileInputStream(kernel.log(i)), kernel.log(i).length(), out);
+                copyCapped(kernel.log(i), out, 2000000);
+            }
+            // What the OpenGL driver said, which Windows programs cannot put in the kernel's log.
+            File glLog = new File(new File(kernel.root(), "Users/user/AppData/Local/PocketNT"), "pntgl.log");
+            if (glLog.isFile()) {
+                out.write("\n\n======== OpenGL ========\n");
+                copyCapped(glLog, out, 2000000);
             }
             // What Android and its drivers said to this app, and what the app said.
             out.write("\n\n======== Android ========\n");
             Process logcat = new ProcessBuilder("logcat", "-d", "-t", "3000", "-v", "time").redirectErrorStream(true).start();
-            copy(logcat.getInputStream(), 0, out);
+            copy(logcat.getInputStream(), out);
             out.flush();
         } catch (IOException | RuntimeException e) {
             ctx.getContentResolver().delete(file, null, null);
@@ -144,30 +180,42 @@ final class Report {
         return file;
     }
 
-    /** Line by line, without what is the user's own. Of one that is too long the middle is left out. */
-    private static void copy(InputStream from, long size, Writer out) throws IOException {
+    /** Line by line, whole, without what is the user's own. */
+    private static void copy(InputStream from, Writer out) throws IOException {
         try (BufferedReader in = new BufferedReader(new InputStreamReader(from, StandardCharsets.UTF_8))) {
-            long at = 0, skipped = 0;
             for (String line; (line = in.readLine()) != null; ) {
-                at += line.length() + 1;
-                if (at > MOST && at < size - MOST) {
-                    skipped++;
-                    continue;
-                }
-                if (skipped > 0) out.write("... " + skipped + " lines left out\n");
-                skipped = 0;
                 out.write(clean(line));
                 out.write('\n');
             }
         }
     }
+    /** Like copy, but only the last maxBytes of the file, so a huge log cannot make the report too big. */
+    private static void copyCapped(File f, Writer out, long maxBytes) throws IOException {
+        long size = f.length();
+        if (size <= maxBytes) { copy(new FileInputStream(f), out); return; }
+        long skip = size - maxBytes;
+        try (InputStream in = new FileInputStream(f)) {
+            long remaining = skip;
+            while (remaining > 0) {
+                long s = in.skip(remaining);
+                if (s <= 0) break;
+                remaining -= s;
+            }
+            out.write("... " + skip + " bytes omitted from this log ...\n");
+            copy(in, out);
+        }
+    }
 
-    /** The project's form for a phone, with the lines about the phone filled in. */
-    private static String form(Context ctx) {
-        return Uri.parse(NEW_ISSUE).buildUpon().appendQueryParameter("template", "device.yml")
-                .appendQueryParameter("phone", phone() + ", Android " + Build.VERSION.RELEASE)
-                .appendQueryParameter("chip", chip() + ", " + Gpu.name())
-                .appendQueryParameter("version", Updates.version(ctx)).build().toString();
+    /** The project's form for a program or for the phone, with the title and the lines about the phone filled in. */
+    private static String form(Context ctx, String title, boolean program) {
+        SharedPreferences prefs = ctx.getSharedPreferences("app", Context.MODE_PRIVATE);
+        String phone = phone() + ", Android " + Build.VERSION.RELEASE, language = prefs.getString("windows language", "");
+        String version = Updates.version(ctx) + (language.isEmpty() ? "" : ", Windows " + prefs.getString("windows version", "of an unknown version") + " " + language);
+        Uri.Builder b = Uri.parse(NEW_ISSUE).buildUpon().appendQueryParameter("template", program ? "program.yml" : "device.yml");
+        if (!title.isEmpty()) b.appendQueryParameter("title", title);
+        if (program) b.appendQueryParameter("version", version + ", " + phone);
+        else b.appendQueryParameter("phone", phone).appendQueryParameter("chip", chip() + ", " + Gpu.name()).appendQueryParameter("version", version);
+        return b.build().toString();
     }
 
     private static String phone() {
@@ -190,14 +238,20 @@ final class Report {
         StringBuilder b = new StringBuilder();
         line(b, "PocketNT", Updates.version(a) + ", in " + a.getResources().getConfiguration().getLocales().get(0).toLanguageTag());
         line(b, "Phone", phone() + ", " + chip());
+        VulkanDrivers.Entry vkDriver = VulkanDrivers.activeEntry(a);
+        if (vkDriver != null) line(b, "Vulkan driver", vkDriver.name + " (" + vkDriver.library.getName() + ")");
+        String vkFallback = VulkanDrivers.lastFallback(a);
+        if (vkFallback != null) line(b, "Driver fallback", vkFallback);
         line(b, "Android", Build.VERSION.RELEASE + " (" + Build.VERSION.SDK_INT + "), patch " + Build.VERSION.SECURITY_PATCH + ", " + Build.DISPLAY);
         line(b, "Linux", System.getProperty("os.version") + ", pages of " + Kernel.pageSize());
         line(b, "Memory", gb(memory.availMem) + " free of " + gb(memory.totalMem) + (memory.lowMemory ? ", low" : ""));
         line(b, "Storage", gb(a.getFilesDir().getUsableSpace()) + " free");
         line(b, "Screen", m.widthPixels + " x " + m.heightPixels + ", " + m.densityDpi + " dpi");
-        line(b, "Windows", !kernel.installed() ? "not installed" : prefs.getString("windows version", "24H2") + ", "
+        line(b, "Windows", !kernel.installed() ? "not installed" : prefs.getString("windows version", "version not noted") + ", "
                 + prefs.getString("windows language", "?")
                 + (kernel.hasDriveD() ? ", with drive D:" : ""));
+        String setup = prefs.getString("setup story", "");
+        if (!setup.isEmpty() && !setup.equals("done")) line(b, "Setup", setup);
         line(b, "Session", kernel.story());
         b.append("\nGraphics\n").append(Gpu.text()).append('\n');
         String ends = ends(a);
@@ -380,14 +434,29 @@ final class Report {
         return out.toString().trim();
     }
 
-    /** Without the names of the user's files, web addresses and mail addresses. */
+    private static final String REST = "[^\"'<>|\\r\\n]*";
+    private static final Pattern WEB = Pattern.compile("(?i)(https?|ftp)://[^\\s\"'<>]*"),
+            MAIL = Pattern.compile("[\\w.+-]+@[\\w-]+\\.[\\w.-]+"),
+            OWN = Pattern.compile("(?i)(Users[\\\\/]+user[\\\\/]+(?:Desktop|Documents|Downloads|Pictures|Music|Videos))[\\\\/]" + REST),
+            DRIVE = Pattern.compile("(?i)\\bD:[\\\\/]" + REST),
+            STORAGE = Pattern.compile("(/storage/emulated/\\d+|/sdcard)/" + REST);
+
+    /** Without the names of the user's files, web addresses and mail addresses. A log has a hundred thousand lines, and most have none. */
     static String clean(String s) {
-        String rest = "[^\"'<>|\\r\\n]*";
-        return s.replaceAll("(?i)(https?|ftp)://[^\\s\"'<>]*", "$1://...")
-                .replaceAll("[\\w.+-]+@[\\w-]+\\.[\\w.-]+", "...@...")
-                .replaceAll("(?i)(Users[\\\\/]+user[\\\\/]+(?:Desktop|Documents|Downloads|Pictures|Music|Videos))[\\\\/]" + rest, "$1/...")
-                .replaceAll("(?i)\\bD:[\\\\/]" + rest, "D:/...")
-                .replaceAll("(/storage/emulated/\\d+|/sdcard)/" + rest, "$1/...");
+        if (s.contains("://")) s = WEB.matcher(s).replaceAll("$1://...");
+        if (s.indexOf('@') >= 0) s = MAIL.matcher(s).replaceAll("...@...");
+        if (s.indexOf(':') >= 0 || s.indexOf('\\') >= 0 || s.indexOf('/') >= 0) {
+            if (has(s, "user")) s = OWN.matcher(s).replaceAll("$1/...");
+            if (has(s, "d:")) s = DRIVE.matcher(s).replaceAll("D:/...");
+            if (s.contains("/storage/") || s.contains("/sdcard")) s = STORAGE.matcher(s).replaceAll("$1/...");
+        }
+        return s;
+    }
+
+    /** Whether it is in there, in capitals or not. */
+    private static boolean has(String s, String what) {
+        for (int i = 0, n = s.length() - what.length(); i <= n; i++) if (s.regionMatches(true, i, what, 0, what.length())) return true;
+        return false;
     }
 
     // ---- The app's own mistakes ----

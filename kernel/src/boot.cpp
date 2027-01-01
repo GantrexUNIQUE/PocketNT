@@ -2,13 +2,17 @@
 // ntdll!LdrInitializeThunk runs.
 #include "boot.hpp"
 #include "console.hpp"
+#include "cpu.hpp"
+#include "cpu_x64.hpp"
 #include "registry.hpp"
 #include "oldcpu.hpp"
 #include "spawn.hpp"
 
-#include <filesystem>
+#ifdef __aarch64__
 #include <asm/hwcap.h>
+#endif
 #include <fcntl.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -16,12 +20,15 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <thread>
 
 #include "file.hpp"
 #include "fs.hpp"
 #include "image.hpp"
 #include "debug.hpp"
+#include "hostinfo.hpp"
 #include "ke.hpp"
 #include "log.hpp"
 #include "nt/accounts.hpp"
@@ -42,14 +49,15 @@ namespace kusd {
 constexpr u32 TickCountMultiplier = 0x004, InterruptTime = 0x008, SystemTime = 0x014,
               TimeZoneBias = 0x020, TimeZoneId = 0x240, ImageNumberLow = 0x02C, ImageNumberHigh = 0x02E, NtSystemRoot = 0x030, NtBuildNumber = 0x260,
               NtProductType = 0x264, ProductTypeIsValid = 0x268, NativeProcessorArchitecture = 0x26A,
-              NtMajorVersion = 0x26C, NtMinorVersion = 0x270, ProcessorFeatures = 0x274, SuiteMask = 0x2D0,
+              NtMajorVersion = 0x26C, NtMinorVersion = 0x270, ProcessorFeatures = 0x274, SuiteMask = 0x2D0, SharedDataFlags = 0x2F0,
               ActiveConsoleId = 0x2D8, CyclesPerYield = 0x2D6, NumberOfPhysicalPages = 0x2E8, QpcFrequency = 0x300, TickCount = 0x320,
-              Cookie = 0x330, ActiveProcessorCount = 0x3C0, ActiveGroupCount = 0x3C4,
+              Cookie = 0x330, UnparkedProcessorCount = 0x36A, ActiveProcessorCount = 0x3C0, ActiveGroupCount = 0x3C4,
               QpcBypassEnabled = 0x3C6, QpcShift = 0x3C7;
 }
 
 static u8* g_kusd_rw = nullptr;  // the kernel's writable alias of the shared page
 
+constexpr u32 kTickCountMultiplier = 0x0FA00000;
 constexpr u64 kEpochDelta = 116444736000000000ull;  // 1601-01-01 to 1970-01-01 in 100 ns
 
 static u64 now_100ns(clockid_t clk) {
@@ -69,6 +77,23 @@ static void put_ksystem_time(u8* at, u64 v) {
     p[0] = static_cast<u32>(v);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     p[1] = static_cast<u32>(v >> 32);
+}
+
+// GetTickCount, as a program reads it now. Not from the clock: the page is behind it by up to a step, and a time that is ahead
+// of what programs read there is one 49 days ago to them.
+u32 tick_count() {
+    if (!g_kusd_rw) return static_cast<u32>(interrupt_time_100ns() / 10000);
+    return static_cast<u32>(*reinterpret_cast<volatile u64*>(g_kusd_rw + kusd::TickCount) * kTickCountMultiplier >> 24);
+}
+
+// GetSystemTimeAsFileTime, for the same reason: an end that is noted now is not later than what programs read next.
+u64 shown_time_100ns() {
+    if (!g_kusd_rw) return system_time_100ns();
+    const auto* p = reinterpret_cast<const u32*>(g_kusd_rw + kusd::SystemTime);
+    for (;;) {
+        const u32 high = __atomic_load_n(p + 1, __ATOMIC_ACQUIRE), low = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(p + 2, __ATOMIC_ACQUIRE) == high) return static_cast<u64>(high) << 32 | low;
+    }
 }
 
 static void update_kusd() {
@@ -127,30 +152,49 @@ static void setup_kusd() {
     }
 
     u8* k = g_kusd_rw;
-    *reinterpret_cast<u32*>(k + kusd::TickCountMultiplier) = 0x0FA00000;
-    *reinterpret_cast<u16*>(k + kusd::ImageNumberLow) = 0xAA64;
-    *reinterpret_cast<u16*>(k + kusd::ImageNumberHigh) = 0xAA64;
+    *reinterpret_cast<u32*>(k + kusd::TickCountMultiplier) = kTickCountMultiplier;
+    *reinterpret_cast<u16*>(k + kusd::ImageNumberLow) = kMachine;
+    *reinterpret_cast<u16*>(k + kusd::ImageNumberHigh) = kMachine;
     const char16_t* root = u"C:\\Windows";
     std::memcpy(k + kusd::NtSystemRoot, root, 2 * std::char_traits<char16_t>::length(root));
     *reinterpret_cast<u32*>(k + kusd::NtBuildNumber) = g_config.build;
     *reinterpret_cast<u32*>(k + kusd::NtProductType) = 1;  // NtProductWinNt
     k[kusd::ProductTypeIsValid] = 1;
-    *reinterpret_cast<u16*>(k + kusd::NativeProcessorArchitecture) = 12;  // PROCESSOR_ARCHITECTURE_ARM64
+    *reinterpret_cast<u16*>(k + kusd::NativeProcessorArchitecture) = kProcessorArchitecture;
     *reinterpret_cast<u32*>(k + kusd::NtMajorVersion) = 10;
     *reinterpret_cast<u32*>(k + kusd::NtMinorVersion) = 0;
+#ifdef __x86_64__
+    setup_processor(k);
+#else
     // PF_* feature flags: those of every ARM64 processor, and those Linux says this one has. JavaScript engines
     // write FJCVTZS where flag 44 is set, and a processor before ARMv8.3 ends the program there.
-    for (int f : {2, 12, 19, 23, 25, 26, 27, 29}) k[kusd::ProcessorFeatures + f] = 1;
-    const unsigned long has = processor_features(), crypto = HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2;
-    const struct { int flag; unsigned long needs; } optional[] = {
-        {30, crypto}, {31, HWCAP_CRC32}, {34, HWCAP_ATOMICS}, {43, HWCAP_ASIMDDP}, {44, HWCAP_JSCVT}, {45, HWCAP_LRCPC}};
-    for (auto& f : optional) k[kusd::ProcessorFeatures + f.flag] = (has & f.needs) == f.needs;
+    auto feature = [&](int f, bool on) { k[kusd::ProcessorFeatures + f] = on ? 1 : 0; };
+    for (int f : {2, 12, 18, 19, 23, 24, 25, 26, 27, 29}) feature(f, true);
+    const unsigned long has = processor_features();
+    const unsigned long has2 = getauxval(AT_HWCAP2);
+    feature(30, (has & (HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2)) == (HWCAP_AES | HWCAP_PMULL | HWCAP_SHA1 | HWCAP_SHA2));
+    feature(31, has & HWCAP_CRC32);
+    feature(34, has & HWCAP_ATOMICS);
+    feature(43, has & HWCAP_ASIMDDP);
+    feature(44, has & HWCAP_JSCVT);
+    feature(45, has & HWCAP_LRCPC);
+    // Not SVE and SME: the contexts of threads that programs get and set have no room for their registers here.
+    feature(62, has & HWCAP_USCAT);
+    feature(64, has & HWCAP_SHA3);
+    feature(65, has & HWCAP_SHA512);
+    feature(66, has2 & HWCAP2_I8MM);
+    feature(67, (has & (HWCAP_FPHP | HWCAP_ASIMDHP)) == (HWCAP_FPHP | HWCAP_ASIMDHP));
+    feature(68, has2 & HWCAP2_BF16);
+    feature(69, has2 & HWCAP2_EBF16);
+#endif
     *reinterpret_cast<u32*>(k + kusd::SuiteMask) = 0x110;  // single user terminal server
+    // DbgMultiSessionSku. Without it the User Manager service waits for something that never comes, and after 300 s it ends itself.
+    *reinterpret_cast<u32*>(k + kusd::SharedDataFlags) = 0x100;
     *reinterpret_cast<u32*>(k + kusd::ActiveConsoleId) = 1;
     // Spin-wait backoff divides by this; Windows measures it at boot.
     *reinterpret_cast<u16*>(k + kusd::CyclesPerYield) = 10;
     *reinterpret_cast<u32*>(k + kusd::NumberOfPhysicalPages) =
-        static_cast<u32>(sysconf(_SC_PHYS_PAGES) * (sysconf(_SC_PAGESIZE) / 4096));
+        static_cast<u32>(host_memory().total / 4096);
     // Programs ask for the performance counter thousands of times a second: ntdll reads the processor's own, without a
     // system call, where this says so. QpcBias stays 0.
     *reinterpret_cast<u64*>(k + kusd::QpcFrequency) = performance_frequency();
@@ -162,6 +206,7 @@ static void setup_kusd() {
                                 __ATOMIC_SEQ_CST);
     *reinterpret_cast<u32*>(k + kusd::ActiveProcessorCount) = g_config.cpus;
     k[kusd::ActiveGroupCount] = 1;
+    *reinterpret_cast<u16*>(k + kusd::UnparkedProcessorCount) = static_cast<u16>(g_config.cpus);
     update_kusd();
     std::thread([] {
         for (;; sleep(60)) update_timezone();  // daylight saving time may begin or end
@@ -180,7 +225,10 @@ static u64 load_file_readonly(const std::string& host, u64* size_out = nullptr) 
     int fd = ::open(host.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     struct stat sb;
-    fstat(fd, &sb);
+    if (fstat(fd, &sb) != 0 || sb.st_size < 0) {
+        close(fd);
+        return 0;
+    }
     u64 base = alloc_guest(std::max<u64>(sb.st_size, 1));
     u64 off = 0;
     while (off < static_cast<u64>(sb.st_size)) {
@@ -251,6 +299,16 @@ constexpr u32 ExceptionList = 0x0, StackBase = 0x8, StackLimit = 0x10, Self = 0x
 u64 g_ntdll32 = 0;
 static u64 g_start32 = 0;
 
+// The last page of a stack is never there, and the three before it say that the end is near: the program then gets an exception that it can
+// handle (grow_stack). Java, which protects pages there itself, knows only this one. Returns how far the stack goes at first.
+static u64 end_of_stack(u64 lowest) {
+    auto& as = AddressSpace::get();
+    u64 at = lowest, size = kPage, near = lowest + kPage, room = 3 * kPage;
+    u32 before;
+    if (!nt_success(as.free(at, size, MEM_DECOMMIT)) || !nt_success(as.protect(near, room, PAGE_READWRITE | PAGE_GUARD, before))) return lowest;
+    return lowest + 4 * kPage;
+}
+
 // The 32-bit TEB, stack and registers of a thread. The registers are where wow64.dll takes them from, at the top of the other stack.
 static bool wow_thread(Thread* th, u64 reserve) {
     auto& as = AddressSpace::get();
@@ -261,7 +319,7 @@ static bool wow_thread(Thread* th, u64 reserve) {
     const u64 t = th->teb, w = t + kWowTeb, peb32 = process().peb + kWowPeb;
     auto put = [&](u32 at, u64 v) { *gp<u32>(w + at) = static_cast<u32>(v); };
     put(0x0, 0xFFFFFFFF);  // ExceptionList
-    put(0x4, sb + ss), put(0x8, sb);
+    put(0x4, sb + ss), put(0x8, end_of_stack(sb));
     put(0x18, w);
     put(0x20, process().pid), put(0x24, th->tid);
     put(0x30, peb32);
@@ -278,7 +336,12 @@ static bool wow_thread(Thread* th, u64 reserve) {
     *gp<i32>(t + 0x180C) = kWowTeb;
     *gp<u64>(t) = w;
     // WOW64_CPURESERVED {Flags, Machine}, then a CONTEXT of x86 and room for the state of XSAVE.
-    const u64 area = align_down(th->stack_base - 0x1000, 16), ctx = area + 4;
+#ifdef __x86_64__
+    const u64 room = std::max<u64>(0x1000, align_up(0x340 + cpu_x64().xstate_size, 0x100));
+#else
+    constexpr u64 room = 0x1000;
+#endif
+    const u64 area = align_down(th->stack_base - room, 16), ctx = area + 4;
     *gp<u16>(area) = 1, *gp<u16>(area + 2) = IMAGE_FILE_MACHINE_I386;
     auto reg = [&](u32 at, u64 v) { *gp<u32>(ctx + at) = static_cast<u32>(v); };
     reg(0x0, 0x1003F);  // CONTEXT_ALL
@@ -287,6 +350,14 @@ static bool wow_thread(Thread* th, u64 reserve) {
     reg(0xA4, th->param), reg(0xB0, th->start);     // ebx eax
     reg(0xB8, g_start32), reg(0xBC, 0x23), reg(0xC0, 0x202), reg(0xC4, sb + ss - 16), reg(0xC8, 0x2B);  // eip cs flags esp ss
     *gp<u16>(ctx + 0xCC) = 0x27F, *gp<u32>(ctx + 0xCC + 24) = 0x1F80;  // FXSAVE: control word, MXCSR
+#ifdef __x86_64__
+    // A CONTEXT_EX, and the registers after SSE's as XSAVE has them, which wow64cpu.dll loads from here.
+    if (const u32 more = cpu_x64().xstate_size; cpu_x64().xstate) {
+        const u64 ex = ctx + 0x2CC, state = align_up(ex + 0x18, 64);
+        const i32 fields[6] = {-0x2CC, static_cast<i32>(state + more - ctx), -0x2CC, 0x2CC, static_cast<i32>(state - ex), static_cast<i32>(more)};
+        std::memcpy(gp<void>(ex), fields, sizeof fields);
+    }
+#endif
     *gp<u64>(t + 0x1480 + 8 * 1) = area;            // TlsSlots: WOW64_TLS_CPURESERVED
     *gp<u64>(t + 0x1480 + 8 * 10) = peb32 + 0x800;  // WOW64_TLS_WOW64INFO
     th->stack_base = area;
@@ -300,7 +371,7 @@ static void wow_process(u64 p, u64 pp) {
     static constexpr u16 kSame[][2] = {{0x8, 0x4}, {0x10, 0x8}, {0x68, 0x38}, {0xA0, 0x58}, {0xA8, 0x5C}, {0xB0, 0x60}, {0xB8, 0x64}, {0xBC, 0x68},
                                        {0xC0, 0x70}, {0xC4, 0x74}, {0xC8, 0x78}, {0xD0, 0x7C}, {0xD8, 0x80}, {0xE0, 0x84}, {0x118, 0xA4},
                                        {0x11C, 0xA8}, {0x120, 0xAC}, {0x124, 0xB0}, {0x128, 0xB4}, {0x12C, 0xB8}, {0x130, 0xBC},
-                                       {0x138, 0xC0}, {0x2C0, 0x1D4}, {0x2F8, 0x1F8}};
+                                       {0x138, 0xC0}, {0x2C0, 0x1D4}, {0x2F8, 0x1F8}, {0x350, 0x22C}};
     for (auto [from, to] : kSame) put(to, *gp<u32>(p + from));
     put(0x8C, (0x800 - 0x600) / 4), put(0x90, w + 0x600);  // room for the list of heaps
     // As with the 64-bit one, the strings follow: ntdll moves the block as a whole.
@@ -321,6 +392,15 @@ static void wow_process(u64 p, u64 pp) {
     text(0x24, 0x38), word(0x2C, 0x48), text(0x30, 0x50), text(0x38, 0x60), text(0x40, 0x70);
     for (u32 i = 0; i < 9; ++i) word(0x4C + 4 * i, 0x88 + 4 * i);
     text(0x70, 0xB0), text(0x78, 0xC0), text(0x80, 0xD0), text(0x88, 0xE0);
+    // The C runtime's table of open files, {count, a byte of flags each, a handle each}, comes with handles of 64 bits from every
+    // program: wow64.dll widens it for a 32-bit one that starts another.
+    if (const u32 at = *gp<u32>(q + 0x8C), size = *gp<u16>(q + 0x88); at && size > 4) {
+        const u32 n = *gp<u32>(at);
+        if (n && size == 4 + u64(n) * 9) {
+            for (u32 i = 0; i < n; ++i) std::memmove(gp<u8>(at + 4 + n + 4 * i), gp<u8>(at + 4 + n + 8 * i), 4);
+            gp<u16>(q + 0x88)[0] = gp<u16>(q + 0x88)[1] = static_cast<u16>(4 + n * 5);
+        }
+    }
     word(0x290, 0x3F0);
     *gp<u32>(q) = *gp<u32>(q + 4) = static_cast<u32>(pool - q);
     // An environment of its own: the 64-bit ntdll frees the other when it has its copy.
@@ -330,7 +410,7 @@ static void wow_process(u64 p, u64 pp) {
     put(0x10, q);
     const u64 info = w + 0x800;  // WOW64INFO: page size, flags of the processor and of the process, machines
     *gp<u32>(info) = kPage;
-    *gp<u16>(info + 0x10) = IMAGE_FILE_MACHINE_ARM64, *gp<u16>(info + 0x12) = IMAGE_FILE_MACHINE_I386;
+    *gp<u16>(info + 0x10) = kMachine, *gp<u16>(info + 0x12) = IMAGE_FILE_MACHINE_I386;
     // PS_SYSTEM_DLL_INIT_BLOCK
     const u64 block = g_ntdll.LdrSystemDllInitBlock;
     u64 b = align_down(block, kPage), n = 2 * kPage;
@@ -343,28 +423,36 @@ static void wow_process(u64 p, u64 pp) {
 }
 
 NTSTATUS setup_thread_memory(Thread* th, u64 reserve, u64 commit) {
-    (void)commit;
     auto& as = AddressSpace::get();
     u64 t = 0, ts = g_wow ? 0x4000 : 0x2000;
     VmPlacement low;
     if (g_wow) low.zero_bits = 0x7FFFFFFF;
     NTSTATUS s = as.allocate(t, ts, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, low);
     if (!nt_success(s)) return s;
-    const u64 reserve32 = reserve;
-    if (g_wow) reserve = 0x40000;  // of the ARM64 code
+    th->teb = th->first_teb = t;
+    if (!reserve) reserve = process().image.MaximumStackSize;
     if (!reserve) reserve = 1 << 20;
+    if (commit > reserve) {
+        const u64 rounded = align_up(commit, 1 << 20);
+        reserve = rounded >= commit ? rounded : commit;
+    }
+    const u64 reserve32 = reserve;
+    // The 64-bit code of a 32-bit program has a stack of its own. Every message that the kernel sends to a window from inside another
+    // takes 7 KB of it, and as many can be inside each other as in other programs (64). Wow64's code wants it below 4 GB, where the
+    // program needs the room itself: threads after the first, which seldom have windows, get less.
+    static std::atomic<bool> first{true};
+    if (g_wow) reserve = first.exchange(false) ? 0x100000 : 0x80000;
     reserve = align_up(reserve, kAllocationGranularity);
     u64 sb = 0, ss = reserve;
     s = as.allocate(sb, ss, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!nt_success(s)) return s;
-    th->teb = t;
     th->stack_alloc = sb;
     th->stack_base = sb + ss;
 
     std::memset(gp<void>(t), 0, 0x2000);
     *gp<u64>(t + teb::ExceptionList) = 0;
     *gp<u64>(t + teb::StackBase) = sb + ss;
-    *gp<u64>(t + teb::StackLimit) = sb;
+    *gp<u64>(t + teb::StackLimit) = end_of_stack(sb);
     *gp<u64>(t + teb::Self) = t;
     *gp<u64>(t + teb::ClientId) = process().pid;
     *gp<u64>(t + teb::ClientId + 8) = th->tid;
@@ -399,6 +487,22 @@ NTSTATUS setup_thread_memory(Thread* th, u64 reserve, u64 commit) {
     return st::SUCCESS;
 }
 
+void free_thread_memory(Thread* th) {
+    u64 t;
+    {
+        std::lock_guard lk(wait_mutex());
+        t = std::exchange(th->teb, 0);
+    }
+    if (!t) return;
+    // The stacks that the TEB names now: a program may have gone to another one and freed the first, whose place can be somebody else's since.
+    const u64 stack = *gp<u64>(t + teb::DeallocationStack), stack32 = g_wow ? *gp<u32>(t + kWowTeb + 0xE0C) : 0;
+    const u64 area = g_ec ? *gp<u64>(t + kTebChpeV2CpuAreaInfo) : 0;  // what the translator had for it, its stack too
+    for (u64 at : {stack, stack32, area, t}) {
+        u64 all = 0;
+        if (at) AddressSpace::get().free(at, all, MEM_RELEASE);
+    }
+}
+
 // ---- the process --------------------------------------------------------------------------
 
 static std::u16string quote_arg(const std::u16string& a) {
@@ -421,9 +525,9 @@ static std::u16string quote_arg(const std::u16string& a) {
 
 // Takes the variables a key of the registry keeps, as a logon does: a path adds to the one before it.
 static void registry_environment(std::vector<std::u16string>& env, const std::u16string& path) {
-    auto name_of = [](const std::u16string& s) { return upcase(s.substr(0, s.find(u'='))); };
+    auto name_of = [](const std::u16string& s) { return fold(s.substr(0, s.find(u'='))); };
     auto find = [&](const std::u16string& name) {
-        return std::find_if(env.begin(), env.end(), [&](auto& s) { return name_of(s) == upcase(name); });
+        return std::find_if(env.begin(), env.end(), [&](auto& s) { return name_of(s) == fold(name); });
     };
     RegistryLock lk;
     std::shared_ptr<RegNode> key;
@@ -455,14 +559,14 @@ static void registry_environment(std::vector<std::u16string>& env, const std::u1
 }
 
 static std::vector<std::u16string> default_environment() {
-    std::string cpus = std::to_string(g_config.cpus);
+    const std::string cpus = std::to_string(g_config.cpus), computer = narrow(computer_name());
     std::vector<std::string> e = {
         "ALLUSERSPROFILE=C:\\ProgramData",
         "APPDATA=C:\\Users\\user\\AppData\\Roaming",
         "CommonProgramFiles=C:\\Program Files\\Common Files",
         "CommonProgramFiles(x86)=C:\\Program Files (x86)\\Common Files",
         "CommonProgramW6432=C:\\Program Files\\Common Files",
-        "COMPUTERNAME=POCKETNT",
+        "COMPUTERNAME=" + computer,
         "ComSpec=C:\\Windows\\system32\\cmd.exe",
         "HOMEDRIVE=C:",
         "HOMEPATH=\\Users\\user",
@@ -471,7 +575,7 @@ static std::vector<std::u16string> default_environment() {
         "OS=Windows_NT",
         "Path=",
         "PATHEXT=.COM;.EXE;.BAT;.CMD",
-        "PROCESSOR_ARCHITECTURE=ARM64",
+        kX64 ? "PROCESSOR_ARCHITECTURE=AMD64" : "PROCESSOR_ARCHITECTURE=ARM64",
         "ProgramData=C:\\ProgramData",
         "ProgramFiles=C:\\Program Files",
         "ProgramFiles(x86)=C:\\Program Files (x86)",
@@ -481,7 +585,7 @@ static std::vector<std::u16string> default_environment() {
         "SystemRoot=C:\\Windows",
         "TEMP=C:\\Users\\user\\AppData\\Local\\Temp",
         "TMP=C:\\Users\\user\\AppData\\Local\\Temp",
-        "USERDOMAIN=POCKETNT",
+        "USERDOMAIN=" + computer,
         "USERNAME=user",
         "USERPROFILE=C:\\Users\\user",
         "windir=C:\\Windows",
@@ -513,7 +617,7 @@ constexpr u32 Mutant = 0x8, ImageBaseAddress = 0x10, ProcessParameters = 0x20, A
               HeapDeCommitFreeBlockThreshold = 0xE0, MaximumNumberOfHeaps = 0xEC, ProcessHeaps = 0xF0,
               OSMajorVersion = 0x118, OSMinorVersion = 0x11C, OSBuildNumber = 0x120, OSPlatformId = 0x124,
               ImageSubsystem = 0x128, ImageSubsystemMajorVersion = 0x12C, ImageSubsystemMinorVersion = 0x130,
-              ActiveProcessAffinityMask = 0x138, SessionId = 0x2C0, ActivationContextData = 0x2F8;
+              ActiveProcessAffinityMask = 0x138, SessionId = 0x2C0, ActivationContextData = 0x2F8, UseCaseMapping = 0x350;
 constexpr u32 kHeapsArray = 0x800;
 }
 
@@ -558,16 +662,21 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
 }
 
 [[noreturn]] void boot(const BootSpec& spec) {
+    const bool time_startup = g_verbose >= 1 && log_details();
+    const auto startup_began = time_startup ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto& as = AddressSpace::get();
     auto& proc = process();
     proc.pid = static_cast<u64>(getpid()) * 8;
     if (spec.child) set_process_token(spec.token);
+    proc.session = process_token()->session;
     ke::attach(spec.parent_pid);
+    PN_INFO("[boot] pid %llu session %u", (unsigned long long)proc.pid, proc.session);
 
     setup_kusd();
 
     NTSTATUS s;
     auto exe = open_image_section(dos_to_nt(spec.image), s);
+#ifndef __x86_64__
     if (exe && x64_allowed()) g_ec = exe->img.machine == IMAGE_FILE_MACHINE_AMD64 && !exe->img.il_only;
     if (exe && !g_ec && spec.machine == IMAGE_FILE_MACHINE_AMD64 && exe->img.machine == IMAGE_FILE_MACHINE_ARM64 && x64_allowed()) {
         g_ec = true;  // regsvr32.exe starts itself so for a DLL for x64
@@ -575,13 +684,15 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
         if (other && other->img.machine == IMAGE_FILE_MACHINE_AMD64) exe = other;
         else g_ec = false;
     }
+#endif
     if (exe && x86_allowed()) g_wow = exe->img.x86();
+    if (g_wow) cpu_runs_x86();
     // A program that cannot be moved has its place before anything else takes some of it.
     u64 eb = 0;
     if (exe && exe->img.runs() && !exe->img.reloc_rva && !nt_success(map_image(exe, eb))) eb = 0;
     if (g_ec) {
         proc.peb = alloc_guest(0x1000);
-        *gp<u64>(proc.peb + kPebEcCodeBitMap) = alloc_guest(16 << 20);
+        *gp<u64>(proc.peb + kPebEcCodeBitMap) = alloc_guest(AddressSpace::get().limit() >> 15);  // a bit for every page; only what is written takes memory
         const u64 info = alloc_guest(0x1000);
         *gp<u16>(info + 4) = IMAGE_FILE_MACHINE_ARM64, *gp<u16>(info + 6) = IMAGE_FILE_MACHINE_AMD64;
         *gp<u64>(proc.peb + kPebChpeV2ProcessInfo) = info;
@@ -610,12 +721,19 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
         PN_INFO("[wow] a 32-bit program, its ntdll at %llx", (unsigned long long)g_ntdll32);
     }
     // The folders of the user's profile. Programs expect the shell to have made them.
-    for (const char* d : {"Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "Favorites", "Links",
-                          "Saved Games", "Searches", "Contacts", "AppData/Local/Temp", "AppData/LocalLow",
-                          "AppData/Roaming/Microsoft/Windows/Recent", "AppData/Roaming/Microsoft/Windows/SendTo",
-                          "AppData/Roaming/Microsoft/Windows/Start Menu/Programs", "AppData/Local/Microsoft/Windows/INetCache"}) {
-        std::error_code ec;
-        std::filesystem::create_directories(fs_root() + "/Users/user/" + d, ec);
+    if (!spec.child) {
+        for (const char* d : {"Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "Favorites", "Links",
+                              "Saved Games", "Searches", "Contacts", "AppData/Local/Temp", "AppData/LocalLow",
+                              "AppData/Roaming/Microsoft/Windows/Recent", "AppData/Roaming/Microsoft/Windows/SendTo",
+                              "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup", "AppData/Local/Microsoft/Windows/INetCache"})
+            make_folders(u"\\??\\C:\\Users\\user\\" + widen(d));
+        // Where Windows keeps packages of drivers. Installers that bring one give up when it cannot be registered.
+        make_folders(u"\\??\\C:\\Windows\\System32\\DriverStore");
+        // Folders that every Windows has. Not every program expects that one can be missing: Citrix Workspace asks for the
+        // common files again and again until it gets them.
+        for (const char* d : {"Program Files/Common Files", "Users/Public/Documents", "Users/Public/Downloads", "Users/Public/Music",
+                              "Users/Public/Pictures", "Users/Public/Videos"})
+            make_folders(u"\\??\\C:\\" + widen(d));
     }
     registry_init(fs_root(), u"S-1-5-21-1385281523-3014575127-2380912836-1000");
     if (const u32 build = installed_build()) {
@@ -633,17 +751,27 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     if (!exe->img.runs()) fatal("%s is not a 64-bit program", narrow(image_dos).c_str());
     s = eb ? st::SUCCESS : map_image(exe, eb);
     if (!nt_success(s)) fatal("cannot map %s (0x%x)", narrow(image_dos).c_str(), s);
+    if (time_startup) {
+        const auto startup_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startup_began).count();
+        logf("[boot] %s mapped in %lld ms", narrow(image_dos).c_str(), static_cast<long long>(startup_ms));
+    }
     proc.image_base = eb;
     proc.image_path = dos_to_nt(image_dos);
+    if (struct stat sb; fstat(exe->fd, &sb) == 0) {
+        proc.image_dev = static_cast<u64>(sb.st_dev);
+        proc.image_ino = static_cast<u64>(sb.st_ino);
+    }
     prepare_accounts(proc.image_path);
 
     // PEB.
     u64 p = proc.peb ? proc.peb : alloc_guest(g_wow ? 0x2000 : 0x1000);
     proc.peb = p;
     *gp<u64>(p + peb::Mutant) = ~0ull;
-    // BitField: IsProtectedProcess, IsProtectedProcessLight
-    if (spec.protection) *gp<u8>(p + 3) |= (spec.protection & 7) == 1 ? 0x42 : 0x02;
+    // BitField: IsProtectedProcessLight. Not IsProtectedProcess, with which user32.dll does not start; who asks for the
+    // protection gets it.
+    if ((spec.protection & 7) == 1) *gp<u8>(p + 3) |= 0x40;
     proc.protection = static_cast<u8>(spec.protection);
+    proc.error_mode = spec.error_mode;
     *gp<u64>(p + peb::ImageBaseAddress) = eb;
     *gp<u32>(p + peb::NumberOfProcessors) = g_config.cpus;
     // Debugging aid: POCKETNT_GFLAGS sets NtGlobalFlag (0x70 = heap tail, free and parameter checks).
@@ -663,7 +791,7 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     *gp<u32>(p + peb::ImageSubsystemMajorVersion) = exe->img.subsystem_major;
     *gp<u32>(p + peb::ImageSubsystemMinorVersion) = exe->img.subsystem_minor;
     *gp<u64>(p + peb::ActiveProcessAffinityMask) = (1ull << g_config.cpus) - 1;
-    *gp<u32>(p + peb::SessionId) = 1;
+    *gp<u32>(p + peb::SessionId) = proc.session;
 
     // API set schema: the .apiset section of apisetschema.dll.
     auto apiset = pe_section_bytes(system32_file("apisetschema.dll"), ".apiset");
@@ -693,7 +821,9 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     *gp<u64>(p + peb::AnsiCodePageData) = acp_data;
     *gp<u64>(p + peb::OemCodePageData) = oem_data;
     *gp<u64>(p + peb::UnicodeCaseTableData) = case_data;
+    *gp<u16>(p + peb::UseCaseMapping) = 0x6A5;  // as on Windows; with 0, ntdll does not ask for l_intl.nls
 
+    if (spec.child && spec.console_windows) console_off();
     // A console program without a terminal still has a console, and so do the programs it starts.
     if (!console_enabled() && !spec.console_windows && (spec.child || exe->img.subsystem == 3)) {
         ConsoleState cs = spec.child ? spec.console_state() : ConsoleState{};
@@ -721,7 +851,7 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
         hout = spec.std_out;
         herr = spec.std_err;
         hcon = spec.console;
-        PN_INFO("[boot] child: console %llx, std %llx %llx %llx, %zu handles", (unsigned long long)hcon,
+        PN_INFO("[boot] child: console %llx flags %x, std %llx %llx %llx, %zu handles", (unsigned long long)hcon, spec.console_flags,
                 (unsigned long long)hin, (unsigned long long)hout, (unsigned long long)herr, spec.handles.size());
         // No console (0) or a new one (-2, or -3 without a window): it gets the one terminal we
         // have; without a terminal the process runs detached (-1) on its std handles.
@@ -770,7 +900,7 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
         }
     } else {
         env = default_environment();
-        std::sort(env.begin(), env.end(), [](const std::u16string& a, const std::u16string& b) { return upcase(a) < upcase(b); });
+        std::sort(env.begin(), env.end(), [](const std::u16string& a, const std::u16string& b) { return fold(a) < fold(b); });
     }
     size_t env_chars = 1;
     for (auto& e : env) env_chars += e.size() + 1;
@@ -783,6 +913,7 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
     *gp<u32>(pp + upp::Flags) = 0x1;  // RTL_USER_PROC_PARAMS_NORMALIZED
     // Without a terminal: CONSOLE_DETACHED_PROCESS, the std handles are files or pipes.
     *gp<u64>(pp + upp::ConsoleHandle) = hcon;
+    *gp<u32>(pp + 0x18) = spec.console_flags;
     *gp<u64>(pp + upp::StandardInput) = hin;
     *gp<u64>(pp + upp::StandardOutput) = hout;
     *gp<u64>(pp + upp::StandardError) = herr;
@@ -825,24 +956,22 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
 
     // The initial thread.
     auto th = std::make_shared<Thread>();
-    th->tid = static_cast<u64>(gettid()) * 8 + 4;
+    th->host_tid = static_cast<int>(gettid());
+    th->tid = static_cast<u64>(th->host_tid) * 8 + 4;
+    apply_thread_affinity(*th);
     th->start = eb + exe->img.entry_rva, th->param = g_wow ? p + kWowPeb : p;
     if (g_wow) wow_process(p, pp);
     s = setup_thread_memory(th.get(), std::max<u64>(exe->img.stack_reserve, 1 << 20), exe->img.stack_commit);
     if (!nt_success(s)) fatal("cannot allocate the initial thread");
     *gp<u16>(th->teb + teb::SameTebFlags) = 0x400;  // InitialThread: ntdll gives .NET programs their entry point by it
+    if (g_wow) *gp<u16>(th->teb + kWowTeb + 0xFCA) = 0x400;
     handles().insert(th, 0x1FFFFF);  // keeps it alive; Windows code never sees this handle
     register_thread(th);
 
     Context ctx{};
-    ctx.ContextFlags = CONTEXT_FULL;
-    ctx.Pc = g_ntdll.RtlUserThreadStart;
     debug_image_mapped(narrow(exe->nt_path), eb);
     debug_image_mapped("ntdll.dll", nb);
-    ctx.X[0] = eb + exe->img.entry_rva;
-    ctx.X[1] = th->param;
-    ctx.X[18] = th->teb;
-    ctx.Sp = th->stack_base;
+    cpu_first_context(ctx, *th);
     PN_INFO("[boot] %s at %llx, ntdll at %llx, PEB %llx, TEB %llx", narrow(image_dos).c_str(), (unsigned long long)eb,
             (unsigned long long)nb, (unsigned long long)p, (unsigned long long)th->teb);
     // A child tells its parent where things are, then waits for NtResumeThread.
@@ -858,6 +987,8 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
         child_report_ready(p, pp, th->tid);
         child_wait_resume();
     }
+    console_watch();
+    trap_thread_init(th.get());
     run_initial_thread(th.get(), ctx);
 }
 

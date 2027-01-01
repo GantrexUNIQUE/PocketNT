@@ -55,16 +55,24 @@ PARTS = """Cursors Fonts Globalization Registration Branding ShellComponents She
 explorer.exe notepad.exe regedit.exe WindowsShell.Manifest System32/en-US System32/{lang} System32/drivers/etc System32/WinMetadata""".split()
 
 # .NET Framework as ARM64 code, its assemblies, PowerShell, the snap-ins, the management classes and
-# the sounds, the colour profiles.
+# the sounds, the colour profiles; the same .NET Framework for x64 programs, the lists that sign Windows' files, and what
+# Windows Update's agent needs.
 # Extracted on their own, so that a stage made before they were wanted gets them too.
 LATER = """Microsoft.NET/FrameworkArm64 Microsoft.NET/assembly/GAC_MSIL Microsoft.NET/assembly/GAC_Arm64
-assembly/GAC_MSIL assembly/GAC_Arm64 assembly/GAC_64 System32/WindowsPowerShell System32/wbem Media System32/spool/drivers/color""".split()
+assembly/GAC_MSIL assembly/GAC_Arm64 assembly/GAC_64 System32/WindowsPowerShell System32/wbem Media System32/spool/drivers/color
+Microsoft.NET/Framework64 Microsoft.NET/assembly/GAC_64 System32/CatRoot System32/catroot2
+System32/Speech SysWOW64/Speech System32/Speech_OneCore SysWOW64/Speech_OneCore
+Speech/Common Speech/Engines/TTS Speech/Engines/Lexicon Speech_OneCore/Engines/TTS
+UUS/uusp.json UUS/arm64/UusBrain.dll UUS/arm64/wuapicore.dll UUS/arm64/wupscore.dll UUS/arm64/wutrust.dll
+UUS/arm64/en-US/wuapicore.dll.mui UUS/arm64/{lang}/wuapicore.dll.mui""".split()
 
 EDGE = "Program Files (x86)/Microsoft/Edge"
 MENU = "ProgramData/Microsoft/Windows/Start Menu"
+COMMON = "Program Files/Common Files"  # OLE DB and ADO, above all
 
 AUDIO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "guest", "pntaudio.dll")
 DRIVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "guest", "pntd3d.dll")
+VULKAN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "guest", "pntvk.dll")
 SHELL = os.path.join(os.path.dirname(DRIVER), "pntshell.exe")
 
 # Files that replace their System32 namesakes. Windows picks common controls 6 out of WinSxS
@@ -219,7 +227,7 @@ def main():
         run(["wimlib-imagex", "extract", a.image, a.index] + ["/Windows/System32/*." + t for t in types] +
             ["/Windows/" + part.format(lang=a.lang) for part in PARTS] +
             ["--dest-dir=" + stage, "--no-acls", "--nullglob", "--preserve-dir-structure"])
-    missing_parts = [p for p in LATER if not os.path.isdir(os.path.join(stage, "Windows", p))]
+    missing_parts = [p for p in (q.format(lang=a.lang) for q in LATER) if not os.path.exists(os.path.join(stage, "Windows", p))]
     if missing_parts and not a.small:
         run(["wimlib-imagex", "extract", a.image, a.index] + ["/Windows/" + p for p in missing_parts] +
             ["--dest-dir=" + stage, "--no-acls", "--nullglob", "--preserve-dir-structure"])
@@ -230,6 +238,11 @@ def main():
             ["/Windows/System32/config/" + h for h in HIVES] + ["/Users/Default/NTUSER.DAT",
              "--dest-dir=" + extra, "--no-acls", "--nullglob", "--preserve-dir-structure"])
 
+    if not a.small:
+        if not os.path.isdir(os.path.join(stage, COMMON)):
+            run(["wimlib-imagex", "extract", a.image, a.index, "/" + COMMON, "--dest-dir=" + stage, "--no-acls",
+                 "--nullglob", "--preserve-dir-structure"])
+        copy_tree(os.path.join(stage, COMMON), os.path.join(a.out, COMMON))
     if a.edge:
         if not os.path.isdir(os.path.join(stage, EDGE)):
             run(["wimlib-imagex", "extract", a.image, a.index, "/" + EDGE, "--dest-dir=" + stage, "--no-acls",
@@ -311,8 +324,13 @@ def main():
             shutil.copy2(os.path.join(sys32_stage, f), sys32)
 
     if os.path.exists(DRIVER):
-        for f in (DRIVER, DRIVER.replace(".dll", "64.dll")):  # for ARM64 programs, and for x64 ones
-            shutil.copy2(f, sys32)
+        for f in ("pntd3d.dll", "pntd3d64.dll", "pntui.dll", "pntui64.dll", "pntgl.dll", "pntgl64.dll", "pntvk.dll", "pntvk64.dll"):  # for ARM64 programs, and for x64 ones
+            src = os.path.join(os.path.dirname(DRIVER), f)
+            if os.path.exists(src):
+                shutil.copy2(src, sys32)
+        vk_json = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "driver", "vulkan", "pntvk.json")
+        if os.path.exists(vk_json):
+            shutil.copy2(vk_json, sys32)
     elif not a.small:
         print("warning: no %s (scripts/build_driver.sh): Direct3D will be drawn by WARP" % os.path.relpath(DRIVER))
     if os.path.exists(AUDIO):
@@ -320,6 +338,14 @@ def main():
             shutil.copy2(f, sys32)
     elif not a.small:
         print("warning: no %s (scripts/build_driver.sh): there will be no sound" % os.path.relpath(AUDIO))
+    if os.path.exists(VULKAN):
+        for f in (VULKAN, VULKAN.replace(".dll", "64.dll")):  # vulkan-1.dll is given pntvk.dll (fs.cpp)
+            shutil.copy2(f, sys32)
+        wow = os.path.join(a.out, "Windows", "SysWOW64")
+        if os.path.isdir(wow) and os.path.exists(VULKAN.replace(".dll", "32.dll")):
+            shutil.copy2(VULKAN.replace(".dll", "32.dll"), os.path.join(wow, "pntvk.dll"))
+    elif not a.small:
+        print("warning: no %s (scripts/build_driver.sh): programs will have no Vulkan" % os.path.relpath(VULKAN))
     if os.path.exists(SHELL):
         shutil.copy2(SHELL, sys32)
     else:

@@ -22,10 +22,13 @@ struct ConsoleState {
 
 // True when the host terminal should be presented as a Windows console.
 bool console_enabled();
+void console_off();  // a child of a pseudoconsole: the terminal is not its console
 void console_init(bool force, const ConsoleState* inherited = nullptr);
 // A console nobody sees, for console programs without a terminal: its screen and input exist, but the
 // standard handles stay the files and pipes they are.
 void console_init_hidden(const ConsoleState* inherited);
+// Starts the thread that passes on Ctrl+C, where there is one. It starts Windows threads, so it has to come after trap_init().
+void console_watch();
 ConsoleState console_state();
 // The cursor moved while another process drew on the shared terminal.
 void console_set_cursor(int x, int y);

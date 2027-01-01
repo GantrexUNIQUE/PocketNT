@@ -19,27 +19,34 @@ JAVAC="${JAVA_HOME:+$JAVA_HOME/bin/}javac"
 
 OUT="$ROOT/build-apk"
 KERNEL="$ROOT/build/android/pocketnt"
-"$ROOT/scripts/build_kernel.sh"
-if command -v zig >/dev/null; then
-  "$ROOT/scripts/build_shell.sh"
-  "$ROOT/scripts/build_driver.sh"
+# POCKETNT_FAST=1 builds only the app: it reuses the kernel, shell and driver already in build/.
+if [[ "${POCKETNT_FAST:-0}" = 1 ]]; then
+  echo "[apk] fast build: kernel, shell and driver are not rebuilt" >&2
 else
-  echo "[apk] zig is not installed: the shell and the graphics driver are left out unless they are built" >&2
+  "$ROOT/scripts/build_kernel.sh"
+  if command -v zig >/dev/null; then
+    "$ROOT/scripts/build_shell.sh"
+    "$ROOT/scripts/build_driver.sh"
+  else
+    echo "[apk] zig is not installed: the shell and the graphics driver are left out unless they are built" >&2
+  fi
 fi
 
 rm -rf "$OUT"
 mkdir -p "$OUT/res" "$OUT/classes" "$OUT/dex" "$OUT/apk/lib/arm64-v8a" "$OUT/apk/assets"
 
 ID="${POCKETNT_APP_ID:-com.pocketnt.app}"
-sed "s/com\.pocketnt\.app\.files/$ID.files/" "$ROOT/app/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
+MANIFEST="${POCKETNT_MANIFEST:-$ROOT/app/AndroidManifest.xml}"
+sed -E "s/com\.pocketnt\.app\.(files|documents)\"/$ID.\1\"/" "$MANIFEST" > "$OUT/AndroidManifest.xml"
 "$BT/aapt2" compile --dir "$ROOT/app/res" -o "$OUT/res/compiled.zip"
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" \
   --manifest "$OUT/AndroidManifest.xml" --rename-manifest-package "$ID" --java "$OUT/gen" \
   $([[ -n "${POCKETNT_RELEASE:-}" ]] || echo --debug-mode) \
   "$OUT/res/compiled.zip"
 
+SRC=("$ROOT/app/src" "$OUT/gen")
 "$JAVAC" --release 17 -nowarn -classpath "$ANDROID_JAR" -d "$OUT/classes" \
-  $(find "$ROOT/app/src" "$OUT/gen" -name '*.java')
+  $(find "${SRC[@]}" -name '*.java')
 "$BT/d8" --release --min-api 26 --lib "$ANDROID_JAR" --output "$OUT/dex" \
   $(find "$OUT/classes" -name '*.class')
 [[ ! -f "$PLATFORM/data/api-versions.xml" ]] ||
@@ -47,13 +54,24 @@ sed "s/com\.pocketnt\.app\.files/$ID.files/" "$ROOT/app/AndroidManifest.xml" > "
 
 cp "$KERNEL" "$OUT/apk/lib/arm64-v8a/libpocketnt.so"
 cp "$ROOT/build/android/pntgpu" "$OUT/apk/lib/arm64-v8a/libpntgpu.so"
+cp "$ROOT/build/android/pntvk" "$OUT/apk/lib/arm64-v8a/libpntvk.so"
 cp "$ROOT/build/android/pntsound" "$OUT/apk/lib/arm64-v8a/libpntsound.so"
 cp "$ROOT/build/android/pntsetup" "$OUT/apk/lib/arm64-v8a/libpntsetup.so"
-for f in pntshell.exe pntd3d.dll pntaudio.dll pntd3d64.dll pntaudio64.dll pntd3d32.dll pntaudio32.dll; do
+for f in pntshell.exe pnt{d3d,audio,sxs,ui,gl,vk}{,64,32}.dll; do
   [[ -f "$ROOT/build/guest/$f" ]] && cp "$ROOT/build/guest/$f" "$OUT/apk/assets/"
 done
+[[ -f "$ROOT/driver/vulkan/pntvk.json" ]] && cp "$ROOT/driver/vulkan/pntvk.json" "$OUT/apk/assets/"
 # Without what only a debugger needs; the files in build/android keep it.
 NDK="${ANDROID_NDK_HOME:-$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1)}"
+# The freedreno OpenGL library, the counters and the direct-present helper of this fork.
+[[ -f "$ROOT/build/android/pntgl" ]] && cp "$ROOT/build/android/pntgl" "$OUT/apk/lib/arm64-v8a/libpntgl.so"
+cp "$ROOT/build/android/libgpuclock.so" "$OUT/apk/lib/arm64-v8a/libgpuclock.so"
+cp "$ROOT/build/android/libdirect.so" "$OUT/apk/lib/arm64-v8a/libdirect.so"
+# Mesa's Gallium freedreno driver (OpenGL ES / EGL), when scripts/build_turnip.sh built it with FREEDRENO_GL=1.
+for f in libEGL_freedreno.so libGLESv2_freedreno.so libgallium_dri.so libdrm.so; do
+  [[ -f "$ROOT/build/turnip/gl/$f" ]] && cp "$ROOT/build/turnip/gl/$f" "$OUT/apk/lib/arm64-v8a/$f"
+done
+[[ -f "$ROOT/driver/freedreno-dri3/freedreno-dri3.zip" ]] && cp "$ROOT/driver/freedreno-dri3/freedreno-dri3.zip" "$OUT/apk/assets/freedreno-dri3.zip"
 STRIP="$(ls "$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip 2>/dev/null | head -1 || true)"
 [[ -n "$STRIP" ]] && "$STRIP" --strip-debug "$OUT"/apk/lib/arm64-v8a/*.so
 cp "$OUT/base.apk" "$OUT/unsigned.apk"

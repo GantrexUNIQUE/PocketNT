@@ -32,6 +32,7 @@ final class Kernel {
     private Process proc;
     private String socket;
     private volatile boolean driveD;
+    private volatile UsbOpticalBridge usbBridge;
     private volatile Integer exit;
     private String why = "?";      // the last session's last words
     static final int LOGS = 3;     // of sessions that are kept      // how the last session's process ended, null while it runs
@@ -71,6 +72,7 @@ final class Kernel {
         if (!made.renameTo(root())) throw new IOException("rename " + made);
         tidy();
         updatePrograms();
+        WindowsDocuments.changed(ctx);
     }
 
     /** Finishes what replaceRoot() began, at the next start if the app ended in between. */
@@ -123,6 +125,7 @@ final class Kernel {
 
     /** A line of the app's own in the log. */
     private void note(String what) {
+        if (!Logging.wanted(ctx)) return;
         try {
             Files.write(log().toPath(), String.format(java.util.Locale.ROOT, "[app] %s, %.3f in this log: %s\n",
                     java.time.Instant.now(), SystemClock.uptimeMillis() % 10_000_000 / 1000.0, what).getBytes(java.nio.charset.StandardCharsets.UTF_8), java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
@@ -140,22 +143,45 @@ final class Kernel {
         String[][] ours = {
             {"pntshell.exe", "System32/pntshell.exe"}, {"pntd3d.dll", "System32/pntd3d.dll"}, {"pntaudio.dll", "System32/pntaudio.dll"},
             {"pntd3d64.dll", "System32/pntd3d64.dll"}, {"pntaudio64.dll", "System32/pntaudio64.dll"},
+            {"pntvk.dll", "System32/pntvk.dll"}, {"pntvk64.dll", "System32/pntvk64.dll"},
+            {"pntsxs.dll", "System32/pntsxs.dll"}, {"pntsxs64.dll", "System32/pntsxs64.dll"},
+            {"pntui.dll", "System32/pntui.dll"}, {"pntui64.dll", "System32/pntui64.dll"},
+            {"pntgl.dll", "System32/pntgl.dll"}, {"pntgl64.dll", "System32/pntgl64.dll"},
+            {"pntvk.dll", "System32/pntvk.dll"}, {"pntvk64.dll", "System32/pntvk64.dll"},
+            {"pntvk.json", "System32/pntvk.json"},
             // Where 32-bit programs look for the same names.
             {"pntshell.exe", "SysWOW64/pntshell.exe"}, {"pntd3d32.dll", "SysWOW64/pntd3d.dll"}, {"pntaudio32.dll", "SysWOW64/pntaudio.dll"},
+            {"pntvk32.dll", "SysWOW64/pntvk.dll"}, {"pntsxs32.dll", "SysWOW64/pntsxs.dll"}, {"pntui32.dll", "SysWOW64/pntui.dll"},
+            {"pntgl32.dll", "SysWOW64/pntgl.dll"},
         };
         for (String[] one : ours) {
             String name = one[0];
             File to = new File(root(), "Windows/" + one[1]), part = new File(to.getPath() + ".new");
             if (!to.getParentFile().isDirectory()) continue;
-            try (InputStream in = ctx.getAssets().open(name)) {
-                byte[] now = readAll(in);
-                if (to.isFile() && Arrays.equals(now, Files.readAllBytes(to.toPath()))) continue;
-                Files.write(part.toPath(), now);
-                if (!part.renameTo(to)) throw new IOException("rename " + part);
-                Log.i(TAG, "updated " + name);
-            } catch (IOException e) {
-                Log.i(TAG, "not updated: " + e);  // the APK may have been built without them
-            }
+            install(name, to, part);
+        }
+        // The graphical speed test of each processor, which Start runs.
+        String[][] tests = {
+            {"bench-arm64.exe", "ProgramData/PocketNT/Tests/bench-arm64.exe"},
+            {"bench-x64.exe", "ProgramData/PocketNT/Tests/bench-x64.exe"},
+            {"bench-x86.exe", "ProgramData/PocketNT/Tests/bench-x86.exe"},
+        };
+        for (String[] one : tests) {
+            File to = new File(root(), one[1]), part = new File(to.getPath() + ".new");
+            if (!to.getParentFile().isDirectory() && !to.getParentFile().mkdirs()) continue;
+            install(one[0], to, part);
+        }
+    }
+
+    private void install(String name, File to, File part) {
+        try (InputStream in = ctx.getAssets().open(name)) {
+            byte[] now = readAll(in);
+            if (to.isFile() && Arrays.equals(now, Files.readAllBytes(to.toPath()))) return;
+            Files.write(part.toPath(), now);
+            if (!part.renameTo(to)) throw new IOException("rename " + part);
+            Log.i(TAG, "updated " + name);
+        } catch (IOException e) {
+            Log.i(TAG, "not updated: " + e);  // the APK may have been built without them
         }
     }
 
@@ -168,6 +194,21 @@ final class Kernel {
 
     synchronized boolean running() {
         return proc != null && proc.isAlive();
+    }
+
+    void setUsbBridge(UsbOpticalBridge bridge) {
+        UsbOpticalBridge old;
+        synchronized (this) {
+            if (usbBridge == bridge) return;
+            old = usbBridge;
+            usbBridge = bridge;
+        }
+        // Close outside the Kernel lock so UI calls (running(), socket()) never block on USB timeouts.
+        if (old != null) old.close();
+    }
+
+    synchronized UsbOpticalBridge usbBridge() {
+        return usbBridge;
     }
 
     /** The abstract socket the running session is served on. */
@@ -193,7 +234,8 @@ final class Kernel {
         stop();
         String unfit = unfit(ctx);
         if (unfit != null) throw new IOException(unfit);
-        nextLog();
+        boolean logOn = Logging.wanted(ctx);
+        if (logOn) nextLog();
         updatePrograms();
         socket = "pocketnt." + android.os.Process.myPid() + "." + System.nanoTime();
         List<String> cmd = new ArrayList<>();
@@ -205,23 +247,47 @@ final class Kernel {
             cmd.add("--drive");
             cmd.add("D=" + WindowsFiles.storage() + "=" + ctx.getString(R.string.phone));
         }
-        cmd.add("--log");
-        cmd.add(log().getAbsolutePath());
-        cmd.add("-v");
+        if (usbBridge != null && usbBridge.running()) {
+            cmd.add("--usb-drive");
+            cmd.add("E=" + usbBridge.socketName());
+        }
+        if (logOn) {
+            cmd.add("--log");
+            cmd.add(log().getAbsolutePath());
+            cmd.add("-v");
+        }
         cmd.add("--no-console");
         cmd.add("--session");
         cmd.add(socket);
         ProcessBuilder pb = new ProcessBuilder(cmd)
                 .directory(ctx.getFilesDir())
                 .redirectErrorStream(true)
-                .redirectOutput(ProcessBuilder.Redirect.appendTo(log()));
+                .redirectOutput(logOn ? ProcessBuilder.Redirect.appendTo(log()) : ProcessBuilder.Redirect.to(new File("/dev/null")));
         pb.environment().put("TMPDIR", ctx.getCacheDir().getAbsolutePath());
+        String vkDriver = VulkanDrivers.envValue(ctx);
+        if (vkDriver != null) pb.environment().put("POCKETNT_VK_DRIVER", vkDriver);
         pb.environment().put("POCKETNT_SCREEN_SIZE", width + "x" + height);
+        pb.environment().put("POCKETNT_PRIVATE_GROUP", "1");
         pb.environment().put("POCKETNT_DPI", String.valueOf(dpi));
-        pb.environment().put("POCKETNT_LOG_LIMIT", "2000000");
+        pb.environment().put("POCKETNT_HZ", String.valueOf(Refresh.rate(ctx)));
+        if (logOn) {
+            pb.environment().put("POCKETNT_LOG_LIMIT", "2000000");
+            pb.environment().put("POCKETNT_LOGTIME", "1");
+            pb.environment().put("POCKETNT_VERBOSE", "1");  // truncated log (log_details); opcode captured in process.cpp unhandled path
+            pb.environment().put("POCKETNT_VK_LOG", "1");
+            if (Logging.glWanted(ctx)) pb.environment().put("POCKETNT_GL_LOG", "1");
+            // The OpenGL driver writes its own log in the Windows profile: a new session starts with an empty one.
+            new File(root(), "Users/user/AppData/Local/PocketNT/pntgl.log").delete();
+        }
+        pb.environment().put("POCKETNT_VULKAN", "1");  // Vulkan programs on: direct present and the 0.5.5 fixes
         pb.environment().put("POCKETNT_SERVICES", Services.setting(ctx));
-        pb.environment().put("POCKETNT_LOGTIME", "1");
+        pb.environment().put("POCKETNT_KEYBOARD_EXTRA", KeyboardLayouts.setting(ctx));
+        pb.environment().put("POCKETNT_CTRL_SHIFT_LAYOUT", KeyboardLayouts.switchWithCtrlShift(ctx) ? "1" : "0");
+        pb.environment().put("POCKETNT_FAST_CORES", FastCores.wanted(ctx) ? "1" : "0");
         if (Gpu.unfit()) pb.environment().put("POCKETNT_GPU", "0");
+        else if (Gpu.old()) pb.environment().put("POCKETNT_GPU_OLD", "1");
+        String gl = GlDriver.path(ctx);
+        if (gl != null) pb.environment().put("POCKETNT_GL_DRIVER", gl);
         if ((ctx.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) {  // files/environment: NAME=value lines, for tests
             File more = new File(ctx.getFilesDir(), "environment");
             if (more.exists())
@@ -269,6 +335,12 @@ final class Kernel {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /** Whether Android ended the last session, or whoever else may. */
+    boolean wasKilled() {
+        Integer code = exit;
+        return code != null && code == 128 + OsConstants.SIGKILL && root().getUsableSpace() >= 100_000_000;
     }
 
     /** Why the last session ended when nobody wanted it to, in words that help. */

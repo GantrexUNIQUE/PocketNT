@@ -12,12 +12,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include "../../../driver/common/sound.hpp"
+#include "../counter.hpp"
 #include "../log.hpp"
 #include "../oldlinux.hpp"
 #include "../spawn.hpp"
@@ -25,6 +27,8 @@
 #include "host.hpp"
 
 namespace pn::win32k {
+
+u64 g_session_base = 0xC0000000;
 
 namespace {
 
@@ -41,6 +45,7 @@ struct Root {
     ShmLock heap;
     u64 id;
     u64 bump;
+    Counter counter;
     u64 bins[kBins];  // free blocks by size class, linked through their first word
     u64 slots[SLOT_COUNT];
 };
@@ -58,7 +63,7 @@ void punch_range(u64 b, u64 total, u64& a, u64& e) {
     e = align_down(b + total, kPage);
 }
 
-Root* root() { return reinterpret_cast<Root*>(kSessionBase); }
+Root* root() { return reinterpret_cast<Root*>(g_session_base); }
 
 long futex(std::atomic<u32>* w, int op, u32 val, const timespec* ts = nullptr) {
     return syscall(SYS_futex, reinterpret_cast<u32*>(w), op, val, ts, nullptr, 0);
@@ -161,12 +166,12 @@ static void take(ShmLock& l, u32 me) {
     }
 }
 
-bool ShmLock::mine() const { return (word.load(std::memory_order_relaxed) & ~kWaiters) == self_tid(); }
-
 // How many of the session's locks this thread has, and how many threads of this process have one or wait for it. A thread
 // that has any goes on until it has given them back, also when the process ends: the whole session waits for them.
 static thread_local u32 t_locks = 0;
 static std::atomic<u32> g_lockers{0};
+
+bool ShmLock::mine() const { return t_locks != 0 && (word.load(std::memory_order_relaxed) & ~kWaiters) == self_tid(); }
 
 void ShmLock::lock() {
     if (mine()) {
@@ -260,14 +265,14 @@ u64 shm_alloc(u64 size) {
     HeapGuard g;
     Root* r = root();
     u64 total;
-    int bin = bin_of(size + sizeof(Block), total);
+    int bin = bin_of(std::max<u64>(size, 8) + sizeof(Block), total);  // room for the link of a free block, whatever is asked
     if (bin >= kBins) fatal("session: a block of %llu bytes", (unsigned long long)size);
     u64 b = r->bins[bin];
     const bool reused = b != 0;
     if (reused) {
         r->bins[bin] = *reinterpret_cast<u64*>(b + sizeof(Block));
     } else {
-        if (r->bump + total > kSessionBase + kSessionSize) fatal("session: out of shared memory");
+        if (r->bump + total > g_session_base + kSessionSize) fatal("session: out of shared memory");
         b = r->bump;
         r->bump += total;
     }
@@ -321,6 +326,22 @@ void shm_free(u64 p) {
     r->bins[h->bin] = b;
 }
 
+bool shm_untouched(const void* at, u64 size) {
+    if (!in_session(reinterpret_cast<u64>(at))) return false;
+    const u64 p = reinterpret_cast<u64>(at) - g_session_base, end = p + size;
+    // The whole pages. (mincore would miss those that are swapped out.)
+    const u64 a = std::min(end, align_up(p, kPage)), e = std::max(a, align_down(end, kPage));
+    const i64 data = lseek(kSessionFd, static_cast<off_t>(a), SEEK_DATA);
+    if (data < 0 ? errno != ENXIO : static_cast<u64>(data) < e) return false;  // ENXIO: none from there to the end of the file
+    // The pages at both ends are shared, with the block's head for one: there it counts what they hold.
+    const auto zeros = [](u64 from, u64 to) {
+        u32 px[kPage / 4];
+        const auto n = static_cast<ssize_t>(to - from);
+        return pread(kSessionFd, px, to - from, static_cast<off_t>(from)) == n && std::all_of(px, px + n / 4, [](u32 c) { return !c; });
+    };
+    return zeros(p, a) && zeros(e, end);
+}
+
 u64& session_slot(int i) { return root()->slots[i]; }
 
 bool session_has(Slot i) { return root()->slots[i] != 0; }
@@ -367,9 +388,48 @@ static void launch(pid_t host, int liveness_write) {
     _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
 }
 
-static void map_session() {
-    void* p = map_at(kSessionBase, kSessionSize, PROT_READ | PROT_WRITE, MAP_SHARED, kSessionFd);
-    if (p != reinterpret_cast<void*>(kSessionBase)) fatal("cannot map the session: %s", strerror(errno));
+// The last one is for a phone that has no room below 4 GB. What was tried of 32-bit programs runs with it, too.
+constexpr u64 kPlaces[] = {0xC0000000, 0xD0000000, 0xB0000000, 0xA0000000, 0x90000000, 0x80000000, 0x1E00000000};
+
+static bool try_map_session() {
+    return map_at(g_session_base, kSessionSize, PROT_READ | PROT_WRITE, MAP_SHARED, kSessionFd) != MAP_FAILED;
+}
+
+// What is in the way, or nobody can tell from a log.
+static void say_whats_there() {
+    FILE* f = fopen("/proc/self/maps", "re");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        unsigned long long from = 0, to = 0;
+        if (sscanf(line, "%llx-%llx", &from, &to) != 2 || from >= g_session_base + kSessionSize || to <= g_session_base) continue;
+        line[strcspn(line, "\n")] = 0;
+        fprintf(stderr, "in the session's place: %s\n", line);
+    }
+    fclose(f);
+}
+
+// The first process of a session: takes a place that is free.
+static void place_session() {
+    const char* wanted = getenv("POCKETNT_SESSION_AT");  // for tests
+    const u64 first = wanted ? strtoull(wanted, nullptr, 16) : 0;
+    int why = 0;
+    for (u64 at : kPlaces) {
+        if (first && at != first) continue;
+        g_session_base = at;
+        if (try_map_session()) return;
+        why = errno;
+        say_whats_there();
+    }
+    fatal("cannot map the session: %s", strerror(why));
+}
+
+static void join_session(const char* at) {
+    g_session_base = strtoull(at, nullptr, 16);
+    if (try_map_session()) return;
+    const int why = errno;
+    say_whats_there();
+    fatal("cannot map the session at %s: %s", at, strerror(why));
 }
 
 static void keep_as(int fd, int want) {
@@ -381,14 +441,14 @@ static void keep_as(int fd, int want) {
 void session_init(int w, int h, const std::string& socket, const std::vector<std::string>& kernel_args) {
     const char* joined = getenv("POCKETNT_SESSION");
     if (joined && fcntl(kSessionFd, F_GETFD) >= 0) {
-        map_session();
-        if (root()->magic == kMagic) return;
+        join_session(joined);
+        if (root()->magic == kMagic) return check_counter(root()->counter, false);
         fatal("the session's memory is not ours");
     }
     int fd = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-session", 0));
     if (fd < 0 || ftruncate(fd, static_cast<off_t>(kSessionSize)) != 0) fatal("memfd: %s", strerror(errno));
     keep_as(fd, kSessionFd);
-    fd = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-frame", 0));
+    fd = frame_memory();
     if (fd < 0 || ftruncate(fd, static_cast<off_t>(kFrameSize)) != 0) fatal("memfd: %s", strerror(errno));
     keep_as(fd, kFrameFd);
     fd = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-sound", 0));
@@ -398,14 +458,20 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
     if (fd < 0 || ftruncate(fd, kPage) != 0) fatal("memfd: %s", strerror(errno));
     keep_as(fd, kTimeFd);
     float whole = 1;
-    pwrite(kSoundFd, &whole, sizeof whole, offsetof(sound::Shared, gain));
-    map_session();
+    for (int i = 0; i < 2; ++i) pwrite(kSoundFd, &whole, sizeof whole, offsetof(sound::Shared, level) + i * sizeof(sound::Shared::Level) + offsetof(sound::Shared::Level, gain));
+    place_session();
     Root* r = root();
-    r->bump = align_up(kSessionBase + sizeof(Root), kPage);
+    r->bump = align_up(g_session_base + sizeof(Root), kPage);
     getentropy(&r->id, sizeof r->id);
+    check_counter(r->counter, true);
     r->magic = kMagic;
-    setenv("POCKETNT_SESSION", "1", 1);
+    char at[24];
+    snprintf(at, sizeof at, "%llx", static_cast<unsigned long long>(g_session_base));
+    setenv("POCKETNT_SESSION", at, 1);
     display_init(w, h);
+    // The Android UI must stay responsive while the whole Windows process
+    // group sleeps. Do this before the zygote or any of its helpers fork.
+    if (!socket.empty() && std::getenv("POCKETNT_PRIVATE_GROUP")) setpgid(0, 0);
     zygote_start();
 
     // The write end stays open in every process of the session; the host reads end of file
@@ -433,8 +499,8 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
 }
 
 void session_register() {
-    u64 base = kSessionBase;
-    munmap(reinterpret_cast<void*>(kSessionBase), kSessionSize);
+    u64 base = g_session_base;
+    munmap(reinterpret_cast<void*>(g_session_base), kSessionSize);
     NTSTATUS s = AddressSpace::get().map_view(base, kSessionSize, MEM_MAPPED, PAGE_READWRITE, kSessionFd, 0, true, nullptr);
     if (!nt_success(s)) fatal("cannot map the session into the address space (0x%x)", s);
 }

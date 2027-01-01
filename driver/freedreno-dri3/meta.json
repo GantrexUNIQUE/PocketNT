@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "type": "freedreno",
+  "name": "Freedreno DRI3",
+  "author": "StevenMXZ",
+  "packageVersion": "35.1",
+  "vendor": "Mesa",
+  "driverVersion": "26.3.0-R14",
+  "libraryName": "libGL.so.1"
+}

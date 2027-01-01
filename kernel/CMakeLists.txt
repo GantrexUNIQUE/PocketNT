@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(pocketnt CXX ASM)
+project(pocketnt CXX C ASM)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,11 +11,17 @@ file(GLOB POCKETNT_SOURCES CONFIGURE_DEPENDS src/*.cpp src/*.S src/nt/*.cpp src/
 add_executable(pocketnt ${POCKETNT_SOURCES})
 
 # x18 holds the Windows TEB while Windows code runs; the kernel must never use it.
-target_compile_options(pocketnt PRIVATE -ffixed-x18 -fno-sanitize=shadow-call-stack
+if(NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+  target_compile_options(pocketnt PRIVATE -ffixed-x18 -fno-sanitize=shadow-call-stack)
+endif()
+target_compile_options(pocketnt PRIVATE
   -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-rtti)
 # Static, so the only host code the seccomp filter lets through is this binary and the vDSO.
 # Far from where programs are: those that cannot be moved are for 0x400000, where static programs are too.
-target_link_options(pocketnt PRIVATE -static -Wl,-z,noexecstack -Wl,--image-base=0x1F00000000)
+# Dynamic, as in the fork: the direct present uses libnativewindow (AHardwareBuffer). The seccomp filter
+# lets through every executable mapping that exists when it is installed (this program, libc, the linker).
+target_link_options(pocketnt PRIVATE -Wl,-z,noexecstack)
+target_link_libraries(pocketnt PRIVATE pntvk_bridge dl nativewindow)
 
 # Makes the root filesystem from an image, in the app and on a computer.
 file(GLOB PNTSETUP_SOURCES CONFIGURE_DEPENDS ../setup/*.cpp)
@@ -34,28 +40,41 @@ target_compile_options(pntvk_bridge PRIVATE -Wall -Wextra -Wno-unused-parameter 
 
 # The process with the phone's Vulkan driver: an ordinary Android program, for Android 13 (Vulkan
 # 1.3) and later. On older versions it does not start, and there is only the software adapter.
-if(ANDROID)
+# Those are of the app; a computer for x64 gets the kernel alone.
+if(ANDROID AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
   file(GLOB PNTGPU_SOURCES CONFIGURE_DEPENDS ../driver/gpu/*.cpp)
-  add_executable(pntgpu ${PNTGPU_SOURCES})
+  add_executable(pntgpu ${PNTGPU_SOURCES} ../driver/common/vk_loader.cpp)
   target_compile_options(pntgpu PRIVATE --target=aarch64-linux-android33
     -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
   target_link_options(pntgpu PRIVATE --target=aarch64-linux-android33 -static-libstdc++)
-  target_link_libraries(pntgpu PRIVATE vulkan)
+  target_link_libraries(pntgpu PRIVATE dl nativewindow)
   # The standalone Vulkan ICD daemon for Windows Vulkan programs (driver/vulkan).
-  add_executable(pntvk ../driver/vulkan/main.cpp ../driver/vulkan/triangle.cpp)
+  add_executable(pntvk ../driver/vulkan/main.cpp ../driver/vulkan/triangle.cpp ../driver/common/vk_loader.cpp)
   target_compile_options(pntvk PRIVATE --target=aarch64-linux-android33
     -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-rtti)
   target_link_options(pntvk PRIVATE --target=aarch64-linux-android33 -static-libstdc++)
-  target_link_libraries(pntvk PRIVATE pntvk_bridge vulkan)
+  target_link_libraries(pntvk PRIVATE pntvk_bridge dl nativewindow)
   # The standalone OpenGL ES 3.x daemon (probe + triangle self-test) for future OpenGL 3+ support.
-  add_executable(pntgl ../driver/gl/main.cpp ../driver/gl/glsl_es.cpp)
+  add_executable(pntgl ../driver/gl/main.cpp ../driver/gl/glsl_es.cpp ../driver/gl/gl_loader.cpp)
   target_compile_options(pntgl PRIVATE --target=aarch64-linux-android29
     -Wall -Wextra -Wno-unused-parameter -fno-rtti)
   target_link_options(pntgl PRIVATE --target=aarch64-linux-android29 -static-libstdc++)
-  target_link_libraries(pntgl PRIVATE EGL GLESv3)
+  # EGL and OpenGL ES are loaded at run time: the phone's drivers, or Mesa's Gallium freedreno driver.
+  target_link_libraries(pntgl PRIVATE dl)
+  # CPU and GPU counters in the app: Adreno's kgsl memstore and cycle counter without root.
+  add_library(gpuclock SHARED ../app/jni/gpuclock/kgsl_busy.c ../app/jni/gpuclock/kgsl_clock.c)
+  target_compile_options(gpuclock PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+  # Direct present in the app: shows the Android buffers a Vulkan program draws into on a SurfaceView (EGL/GLES).
+  add_library(direct SHARED ../app/jni/direct/direct.c)
+  target_compile_options(direct PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+  target_link_libraries(direct PRIVATE android nativewindow EGL GLESv2)
   # The process with the phone's audio.
-  add_executable(pntsound ../driver/sound/main.cpp)
+  add_executable(pntsound ../driver/sound/main.cpp ../driver/sound/aaudio.cpp)
   target_compile_options(pntsound PRIVATE -Wall -Wextra)
   target_link_options(pntsound PRIVATE -static-libstdc++)
   target_link_libraries(pntsound PRIVATE aaudio log)
+  # That with a Mac's, for the Linux of its virtual machine (macos/build_guest.sh).
+  add_executable(pntsound-mac ../driver/sound/main.cpp ../driver/sound/vsock.cpp)
+  target_compile_options(pntsound-mac PRIVATE -Wall -Wextra)
+  target_link_options(pntsound-mac PRIVATE -static)
 endif()

@@ -3,7 +3,7 @@
 #include <unistd.h>
 
 #include <chrono>
-#include <optional>
+#include <string_view>
 
 #include "../boot.hpp"
 #include "../ke.hpp"
@@ -20,35 +20,52 @@ namespace pn {
 
 // ---- object names ---------------------------------------------------------------------------
 
-// All programs are in one session, so its BaseNamedObjects and the global one are the same
-// directory, and Global\\, Local\\ and Session\\n\\ in front of a name change nothing.
-static void simplify(std::u16string& p) {
-    static const std::u16string own = u"\\SESSIONS\\1\\BASENAMEDOBJECTS", base = u"\\BASENAMEDOBJECTS";
-    std::u16string up = upcase(p);
-    if (up.compare(0, own.size(), own) == 0) {
-        p.erase(0, 11);  // "\\Sessions\\1"
-        up.erase(0, 11);
+// CSR gives Win32 the appropriate directory handle. Resolve links relative to
+// that directory, including when a different process passed us the handle.
+// Leave a final link intact for NtOpenSymbolicLinkObject and NtOpenDirectoryObject.
+static NTSTATUS resolve_named_objects(std::u16string& path) {
+    constexpr std::u16string_view global = u"\\BASENAMEDOBJECTS", sessions = u"\\SESSIONS\\",
+                                  links = u"\\SESSIONS\\BNOLINKS";
+    if (path.size() <= global.size() || path.front() != u'\\') return st::SUCCESS;
+    const auto upper = upcase(path);
+    std::u16string_view rest = upper;
+    if (rest.starts_with(links)) rest.remove_prefix(links.size());
+    else if (rest.starts_with(global)) rest.remove_prefix(global.size());
+    else if (rest.starts_with(sessions)) {
+        rest.remove_prefix(sessions.size());
+        const auto slash = rest.find(u'\\');
+        if (slash == rest.npos || !rest.substr(slash).starts_with(global)) return st::SUCCESS;
+        const auto id = rest.substr(0, slash);
+        rest.remove_prefix(slash + global.size());
+        if (rest.empty() || rest.front() != u'\\') return st::SUCCESS;
+        if (id == u"0") path.erase(0, sessions.size() + 1);
+        else if (id != u"1") return st::OBJECT_PATH_NOT_FOUND;
+    } else return st::SUCCESS;
+
+    // Each link consumes a component of the original name. Use the same
+    // targets as directory handles opened through NtOpenDirectoryObject.
+    bool numbered = upper.starts_with(links);
+    while (!rest.empty() && rest.front() == u'\\') {
+        const auto end = rest.find(u'\\', 1);
+        if (end == rest.npos) break;
+        const auto part = rest.substr(1, end - 1);
+        if (numbered) {
+            if (part != u"0" && part != u"1") return st::OBJECT_PATH_NOT_FOUND;
+        } else if (part != u"GLOBAL" && part != u"LOCAL" && part != u"SESSION") break;
+        rest.remove_prefix(end);
+        const auto length = path.size() - rest.size();
+        auto link = Namespace::get().lookup(path.substr(0, length));
+        if (!link || link->type != ObjType::SymbolicLink) return st::OBJECT_PATH_NOT_FOUND;
+        path.replace(0, length, static_cast<SymbolicLink*>(link.get())->target);
+        numbered = part == u"SESSION";
     }
-    if (up.compare(0, base.size() + 1, base + u"\\") != 0) return;
-    for (;;) {
-        size_t at = base.size() + 1, n = 0;
-        if (up.compare(at, 7, u"GLOBAL\\") == 0) n = 7;
-        else if (up.compare(at, 6, u"LOCAL\\") == 0) n = 6;
-        else if (up.compare(at, 8, u"SESSION\\") == 0) {
-            size_t e = up.find(u'\\', at + 8);
-            if (e != std::u16string::npos) n = e + 1 - at;
-        }
-        if (!n) return;
-        p.erase(at, n);
-        up.erase(at, n);
-    }
+    return st::SUCCESS;
 }
 
 static NTSTATUS object_path_raw(u64 attrs, std::u16string& out);
 NTSTATUS object_path(u64 attrs, std::u16string& out) {
     NTSTATUS s = object_path_raw(attrs, out);
-    if (nt_success(s)) simplify(out);
-    return s;
+    return nt_success(s) ? resolve_named_objects(out) : s;
 }
 
 NTSTATUS new_object_path(u64 attrs, std::u16string& out) {
@@ -159,15 +176,22 @@ static NTSTATUS create_named(Call& c, u64 handle_out, u32 access, u64 attrs, Obj
     return result;
 }
 
+NTSTATUS close_handle(u64 h, bool moved) {
+    HandleEntry e;
+    handles().entry(h, e);
+    const NTSTATUS s = handles().close(h);
+    // What waits on the file ends now: once this returns, the program may use the memory for something else.
+    if (e.obj && e.obj->type == ObjType::File && static_cast<File*>(e.obj.get())->sock && !handles().holds(e.obj.get()))
+        afd_close(std::static_pointer_cast<File>(e.obj), moved);
+    return s;
+}
+
 NTSYS(NtClose) {
     u64 h = c.arg(0);
     if (h == kCurrentProcess || h == kCurrentThread) return st::SUCCESS;
     HandleEntry e;
     if (handles().entry(h, e) && e.attributes & OBJ_PROTECT_CLOSE) return st::HANDLE_NOT_CLOSABLE;
-    NTSTATUS s = handles().close(h);
-    // What waits on the file ends now: once this returns, the program may use the memory for something else.
-    if (e.obj && e.obj->type == ObjType::File && static_cast<File*>(e.obj.get())->sock && !handles().holds(e.obj.get()))
-        afd_cancel(std::static_pointer_cast<File>(e.obj), 0, nullptr);
+    NTSTATUS s = close_handle(h);
     if (e.obj && e.obj->type == ObjType::Port) alpc_closed(e.obj);
     return s;
 }
@@ -210,7 +234,7 @@ static NTSTATUS event_op(Call& c, int op, bool tells = true) {  // 0 set, 1 rese
     if (tells && c.arg(1)) *gp<u32>(c.arg(1)) = ev->get();
     ev->set(op != 1);
     if (op == 0 && making_accounts()) accounts_event(ev->name);
-    if (op == 2) ev->set(false);  // waiters that run before this see the pulse; good enough
+    if (op == 2) ev->set(false);  // who waited has it already (wake_object)
     return st::SUCCESS;
 }
 
@@ -290,17 +314,35 @@ NTSYS(NtReleaseSemaphore) {
     return sem->add(n, out_ptr<i32>(c.arg(2))) ? st::SUCCESS : st::SEMAPHORE_LIMIT_EXCEEDED;
 }
 
+// NtQuerySemaphore(SemaphoreHandle, SemaphoreInformationClass, SemaphoreInformation, Length, ReturnLength): how many are
+// left, and of how many. Programs whose modules share something by a semaphore's count read it back with this.
+NTSYS(NtQuerySemaphore) {
+    NTSTATUS s;
+    auto sem = ref_as<Semaphore>(c.arg(0), ObjType::Semaphore, s);
+    if (!sem) return s;
+    if (c.arg32(1) != 0) return st::INVALID_INFO_CLASS;
+    if (c.arg32(3) != 8) return st::INFO_LENGTH_MISMATCH;
+    std::lock_guard lk(wait_mutex());
+    *gp<i32>(c.arg(2)) = sem->value();
+    *gp<i32>(c.arg(2) + 4) = sem->max;
+    if (c.arg(4)) *gp<u32>(c.arg(4)) = 8;
+    return st::SUCCESS;
+}
+
 // ---- waiting ------------------------------------------------------------------------------
 
 using Clock = std::chrono::steady_clock;
 
 // Converts an NT timeout (NULL = infinite, negative = relative, positive = absolute) to a
 // deadline. Returns false for an infinite wait.
-static bool deadline_of(u64 timeout_ptr, Clock::time_point& out) {
+// SleepEx(INFINITE) asks for the most negative number there is: in nanoseconds it became 0, and the thread that
+// .NET keeps for its timers spun. What is longer than a hundred years is a hundred years.
+bool deadline_of(u64 timeout_ptr, Clock::time_point& out) {
     if (!timeout_ptr) return false;
+    constexpr int64_t longest = 864000000000ll * 36500;
     int64_t t = *gp<int64_t>(timeout_ptr);
-    int64_t rel_100ns = t < 0 ? -t : std::max<int64_t>(0, t - static_cast<int64_t>(system_time_100ns()));
-    out = Clock::now() + std::chrono::nanoseconds(rel_100ns * 100);
+    int64_t rel_100ns = t < 0 ? -std::max(t, -longest) : std::max<int64_t>(0, t - static_cast<int64_t>(system_time_100ns()));
+    out = Clock::now() + std::chrono::nanoseconds(std::min(rel_100ns, longest) * 100);
     return true;
 }
 
@@ -323,7 +365,7 @@ static std::shared_ptr<Object> wait_object(u64 h, NTSTATUS& s) {
     return o;
 }
 
-static NTSTATUS wait_objects(Call& c, std::vector<std::shared_ptr<Object>>& objs, bool all, bool alertable,
+static NTSTATUS wait_objects(Call& c, const std::vector<std::shared_ptr<Object>>& objs, bool all, bool alertable,
                              u64 timeout_ptr, bool poll = false) {
     Clock::time_point deadline;
     bool timed = deadline_of(timeout_ptr, deadline);
@@ -335,8 +377,11 @@ static NTSTATUS wait_objects(Call& c, std::vector<std::shared_ptr<Object>>& objs
     std::unique_lock lk(wait_mutex());
     Waiter waiter;
     waiter.objects = &objs;
+    waiter.takes = true;
+    waiter.all = all;
+    waiter.thread = me;
     for (;;) {
-        if (me && me->ending) return st::THREAD_IS_TERMINATING;
+        if (me && ends_in_call(*me)) return st::THREAD_IS_TERMINATING;
         if (alertable && me && !me->apcs.empty()) {
             waiter.leave();
             lk.unlock();
@@ -347,45 +392,32 @@ static NTSTATUS wait_objects(Call& c, std::vector<std::shared_ptr<Object>>& objs
             me->alerted = false;
             return st::ALERTED;
         }
-        bool shared = false;
-        for (auto& o : objs) shared |= o->cell != nullptr;
-        std::optional<ke::Guard> g;
-        if (shared) g.emplace();  // looking and taking are one step for every process
-        auto ready = [&](Object* o) { return !o->waitable() || o->signaled(me); };
-        if (all) {
-            bool ok = true;
-            for (auto& o : objs) ok = ok && ready(o.get());
-            if (ok) {
-                for (auto& o : objs) o->consume(me);
-                return st::SUCCESS;
-            }
-        } else {
-            for (size_t i = 0; i < objs.size(); ++i) {
-                if (ready(objs[i].get())) {
-                    objs[i]->consume(me);
-                    return static_cast<NTSTATUS>(i);
-                }
-            }
-        }
-        g.reset();
+        NTSTATUS result;
+        if (take_signaled(objs, all, me, result)) return result;
         if (timed) {
             if (Clock::now() >= deadline) return st::TIMEOUT;
             waiter.wait(lk, &deadline);
         } else {
             waiter.wait(lk);
         }
+        if (waiter.taken) return waiter.result;
     }
 }
 
-NTSTATUS poll_objects(Call& c, const u64* hs, u32 n, bool all, bool alertable) {
-    std::vector<std::shared_ptr<Object>> v;
+bool resolve_wait_objects(const u64* hs, u32 n, std::vector<std::shared_ptr<Object>>& out) {
+    out.clear();
+    out.reserve(n);
     for (u32 i = 0; i < n; ++i) {
         NTSTATUS s;
         auto o = wait_object(hs[i], s);
-        if (!o) return 0xFFFFFFFF;  // WAIT_FAILED
-        v.push_back(o);
+        if (!o) return false;
+        out.push_back(std::move(o));
     }
-    return wait_objects(c, v, all, alertable, 0, true);
+    return true;
+}
+
+NTSTATUS poll_objects(Call& c, const std::vector<std::shared_ptr<Object>>& objs, bool all, bool alertable) {
+    return wait_objects(c, objs, all, alertable, 0, true);
 }
 
 NTSYS(NtWaitForSingleObject) {
@@ -461,7 +493,7 @@ NTSYS(NtWaitForAlertByThreadId) {
     Waiter waiter;
     waiter.alert = me;
     for (;;) {
-        if (me->ending) return st::THREAD_IS_TERMINATING;
+        if (ends_in_call(*me)) return st::THREAD_IS_TERMINATING;
         if (me->id_alert) {
             me->id_alert = false;
             return st::ALERTED;
@@ -633,7 +665,7 @@ NTSYS(NtDuplicateObject) {
     } else if (out) {
         put_word(out, handles().insert(obj, access, c.arg32(5)));
     }
-    if ((options & DUPLICATE_CLOSE_SOURCE) && !src_proc) handles().close(src);
+    if ((options & DUPLICATE_CLOSE_SOURCE) && !src_proc) close_handle(src, dst_proc != nullptr);
     return result;
 }
 
@@ -672,13 +704,14 @@ NTSYS(NtQueryObject) {
     };
     switch (cls) {
         case 0: {  // ObjectBasicInformation
+            if (ret) *ret = 0x38;
             if (len < 0x38) return st::INFO_LENGTH_MISMATCH;
+            if (!buf) return st::ACCESS_VIOLATION;
             std::memset(gp<void>(buf), 0, 0x38);
             *gp<u32>(buf + 0) = e.attributes;
-            *gp<u32>(buf + 4) = obj->type == ObjType::File ? file_rights(e.access) : e.access;
+            *gp<u32>(buf + 4) = obj->type == ObjType::File ? file_rights(e.access) : obj->type == ObjType::Key ? key_rights(e.access) : e.access;
             *gp<u32>(buf + 8) = 1;  // HandleCount
             *gp<u32>(buf + 12) = 2;  // PointerCount
-            if (ret) *ret = 0x38;
             return st::SUCCESS;
         }
         case 1: {  // ObjectNameInformation
@@ -696,10 +729,11 @@ NTSYS(NtQueryObject) {
             return put_name(tn, 0x58);
         }
         case 4: {  // ObjectHandleFlagInformation
+            if (ret) *ret = 2;
             if (len < 2) return st::INFO_LENGTH_MISMATCH;
+            if (!buf) return st::ACCESS_VIOLATION;
             gp<u8>(buf)[0] = (e.attributes & OBJ_INHERIT) != 0;
             gp<u8>(buf)[1] = (e.attributes & OBJ_PROTECT_CLOSE) != 0;
-            if (ret) *ret = 2;
             return st::SUCCESS;
         }
     }

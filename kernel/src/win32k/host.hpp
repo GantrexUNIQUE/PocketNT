@@ -9,6 +9,7 @@ namespace pn::win32k {
 
 // The frame buffer (kFrameFd): a header page {u32 'PNTF', width, height, stride; u64 frames}
 // and 32-bit BGRX rows, top down.
+int frame_memory();
 constexpr u64 kFrameHeader = 4096;
 constexpr i32 kScreenMost = 3840;  // pixels each way; what is not used takes no memory
 constexpr u64 kFrameSize = kFrameHeader + u64(kScreenMost) * kScreenMost * 4;
@@ -22,5 +23,8 @@ void display_init(int w, int h);
 bool tell_display(const std::string& text);
 // Ends every program and the session; the display learns whether to start it again.
 void end_session(bool restart);
+
+// Direct present: serves the Vulkan daemon's requests (Android buffers of a window shown straight on the screen).
+void direct_serve(int fd);
 
 }  // namespace pn::win32k

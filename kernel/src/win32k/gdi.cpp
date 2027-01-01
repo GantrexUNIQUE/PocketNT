@@ -113,6 +113,12 @@ bool gdi_delete(u64 h) {
     return true;
 }
 
+u32 gdi_count() {
+    Table& t = table();
+    std::lock_guard lk(t.mu);
+    return static_cast<u32>(std::count_if(t.objects.begin(), t.objects.end(), [](const auto& o) { return !o.second->stock; }));
+}
+
 u64 stock_object(int index) {
     Table& t = table();
     return index >= 0 && index < 22 ? t.stock[index] : 0;
@@ -287,7 +293,7 @@ NTSYS(NtGdiCreateSolidBrush) { return gdi_insert(new_brush(0, c.arg32(0) & 0xFFF
 NTSYS(NtGdiCreateBitmap) {
     i32 w = static_cast<i32>(c.arg32(0)), h = static_cast<i32>(c.arg32(1));
     u32 planes = c.arg32(2), bpp = c.arg32(3);
-    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return 0;
+    if (!bitmap_fits(w, h)) return 0;
     auto b = std::make_shared<Bitmap>();
     b->width = w;
     b->height = h;

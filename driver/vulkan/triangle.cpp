@@ -113,7 +113,7 @@ bool run_triangle_test(VkPhysicalDevice phys, TriangleTestPayload* out) {
     vkGetPhysicalDeviceProperties(phys, &props);
     VkPhysicalDeviceMemoryProperties mem_props{};
     vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
-    std::printf("gpu %s\n", props.deviceName);
+    if (!out) std::printf("gpu %s\n", props.deviceName);  // who gets the result in a structure needs no words in the log
 
     const int qfam = find_graphics_queue_family(phys);
     if (qfam < 0) {
@@ -139,6 +139,12 @@ bool run_triangle_test(VkPhysicalDevice phys, TriangleTestPayload* out) {
         if (out) out->vk_result = static_cast<i32>(r);
         return fail("vkCreateDevice", r);
     }
+#ifdef __ANDROID__
+    if (!pnt_vk_load_device(dev)) {
+        if (out) out->vk_result = static_cast<i32>(VK_ERROR_INITIALIZATION_FAILED);
+        return fail("load_device");
+    }
+#endif
 
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(dev, static_cast<uint32_t>(qfam), 0, &queue);
@@ -442,7 +448,7 @@ bool run_triangle_test(VkPhysicalDevice phys, TriangleTestPayload* out) {
         const uint8_t br = px[0], bg = px[1], bb = px[2], ba = px[3];
         vkUnmapMemory(dev, readback_mem);
 
-        std::printf("center %u,%u,%u\ncorner %u,%u,%u\n", cr, cg, cb_px, br, bg, bb);
+        if (!out) std::printf("center %u,%u,%u\ncorner %u,%u,%u\n", cr, cg, cb_px, br, bg, bb);
         const bool center_red = cr > 200 && cg < 50 && cb_px < 50;
         const bool corner_black = br < 50 && bg < 50 && bb < 50;
         if (out) {
@@ -458,7 +464,7 @@ bool run_triangle_test(VkPhysicalDevice phys, TriangleTestPayload* out) {
             out->vk_result = 0;
         }
         if (center_red && corner_black) {
-            std::puts("triangle ok");
+            if (!out) std::puts("triangle ok");
             ok = true;
         } else {
             std::puts("no: unexpected triangle pixels");

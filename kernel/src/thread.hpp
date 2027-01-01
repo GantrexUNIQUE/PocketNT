@@ -1,11 +1,10 @@
 // Processes, threads and the trap engine.
 //
 // Windows code runs natively on host threads. A seccomp filter lets system calls from the
-// kernel's own code through and turns every other `svc` into SIGSYS. The SIGSYS handler
-// reads the Windows system service number from the `svc` immediate and dispatches it.
+// kernel's own code through and turns every other one into SIGSYS. The SIGSYS handler
+// reads the number of the Windows service from the `svc` instruction (ARM64) or from rax (x64)
+// and dispatches it.
 #pragma once
-namespace pn { extern bool g_ec; }
-#include <setjmp.h>
 #include <signal.h>
 #include <ucontext.h>
 
@@ -16,25 +15,45 @@ namespace pn { extern bool g_ec; }
 #include <vector>
 #include <string>
 
+#include "cpu.hpp"
+#include "hostinfo.hpp"
 #include "image.hpp"
 #include "object.hpp"
 
 namespace pn {
+
+// A place to go back to, over all that was called since: `if (JUMP_HERE(j, true) == 0) ...`, and jump_back(j) makes that 1. As sigsetjmp
+// and siglongjmp do, but those of some phones check more than the registers and end the process: Huawei's says "setjmp checksum mismatch".
+struct Jump {
+    u64 regs[23];
+    u64 mask;
+    bool masked;
+};
+extern "C" int pn_save(u64* regs) __attribute__((returns_twice));
+extern "C" [[noreturn]] void pn_back(const u64* regs);
+void jump_mask(Jump& j, bool masked);  // with the signals that are held back, if they are to be the same again
+[[noreturn]] void jump_back(const Jump& j);
+#define JUMP_HERE(j, masked) (jump_mask(j, masked), pn_save((j).regs))
+
 
 struct Process : Object {
     Process() : Object(ObjType::Process) {}
     u64 pid = 0;
     u64 peb = 0;
     u8 protection = 0;  // PS_PROTECTION
+    std::atomic<u32> error_mode{1};  // ProcessDefaultHardErrorMode; bit 0: NtRaiseHardError tells the user
     u64 image_base = 0;
     std::u16string image_path;  // NT path of the main image
+    u64 image_dev = 0, image_ino = 0;  // which file of the host's that is, whatever it is called by now
     std::atomic<u64> exiting{0};  // the thread that ends the process; the others are stopped
     u32 exit_status = st::PENDING;
     // A child process: another host process running its own kernel (see spawn.hpp).
     bool remote = false;
+    bool remote_started = false;
     bool stand_in = false;  // see ke::stand_ins()
     u32 session = 1;
     int host_pid = 0;
+    u64 affinity = 0;  // Windows processors mask; 0: the default of the session
     int ctl = -1;  // control socket
     u64 params = 0;
     u64 main_tid = 0;
@@ -52,12 +71,18 @@ struct Apc {
 struct Thread : Object {
     Thread() : Object(ObjType::Thread) {}
     u64 tid = 0;
-    u64 teb = 0;
+    int host_tid = 0;  // Linux thread id
+    u64 affinity = 0;  // Windows processors mask; 0: the process's
+    u64 teb = 0;          // 0 once it has ended: others read it, and what it points to, with wait_mutex() held
+    u64 first_teb = 0;    // the same, and stays
     u64 stack_base = 0;   // high end
     u64 stack_alloc = 0;  // allocation base
     u64 start = 0, param = 0;
     u32 exit_status = st::PENDING;
     bool exited = false;
+    u64 ended = 0;    // when, and
+    HostThread used;  // what it had used by then
+    std::atomic<bool> hidden{false};  // ThreadHideFromDebugger: once set, it stays
     bool alerted = false;        // NtAlertThread
     u32 execution_state = 0;     // SetThreadExecutionState's flags that last
     bool id_alert = false;       // NtAlertThreadByThreadId
@@ -69,15 +94,16 @@ struct Thread : Object {
     int suspend_count = 0;
     bool ending = false;                        // another thread terminated it
     u32 ending_status = 0;
+    bool terminates = false, doomed = false;    // it is about to terminate another one, or to be terminated (NtTerminateThread, 32-bit programs)
     std::atomic<ucontext_t*> in_call{nullptr};  // of the system call it is in
     ucontext_t* halted = nullptr;               // of where it is suspended
     std::unique_ptr<Context> set_context;       // to go on with instead
-    int rings = 0;                              // how often it was asked to come out of x64 code (trap.cpp)
+    std::chrono::steady_clock::time_point rung{};  // since when it is asked to come out of x64 code (trap.cpp)
     bool started = true;                        // false until a thread created here first runs
     Context first{};                            // what it starts with
-    sigjmp_buf exit_jmp;
+    Jump exit_jmp;
     void* altstack = nullptr;
-    u64 host_scs[512] = {};  // x18 target for host code (shadow call stack, if used)
+    u64 host_scs[kX64 ? 1 : 512] = {};  // x18 target for host code (shadow call stack, if used)
     bool waitable() const override { return true; }
     bool signaled(Thread*) const override { return exited || (remote && remote->signaled(nullptr)); }
     bool shared() const override { return remote != nullptr; }
@@ -88,16 +114,31 @@ struct Thread : Object {
     std::vector<Callout*> callouts;
     std::vector<void*> callout_stacks;
     void* win32 = nullptr;  // win32k's per-thread state
+    // For Windows' translator: this thread may write to translated code, and what the kernel wrote to for it (trap.cpp).
+    bool writes_code = false;
+    std::vector<u64> wrote_code;
+    // How often the system call it is in read or wrote where the program has no memory (see pass_over in trap.cpp).
+    u32 bad_pointer = 0;
     std::shared_ptr<Object> token;  // set while it impersonates
     std::shared_ptr<Process> remote;  // the initial thread of a child process
-    bool remote_started = false;
     std::shared_ptr<Semaphore> frame_slot;  // DXGI's, that this thread took last: its next present gives it back
     std::weak_ptr<Semaphore> chain_slot;    // DXGI's for a swap chain that this thread is making (NtCreateCompositionSurfaceHandle)
+    std::weak_ptr<Object> message_ports[2];  // CoreMessaging's (nt/iocp.cpp)
 };
 
 Process& process();
+// CPU affinity. A mask is in Windows' processors, bit 0 for the first core of the phone.
+u64 default_process_affinity();
+u64 process_affinity_mask();
+bool set_process_affinity_mask(Process& p, u64 mask);
+u64 thread_affinity_mask(const Thread& th);
+bool set_thread_affinity_mask(Thread& th, u64 mask);
+void apply_startup_affinity();  // pins this process's first thread, from POCKETNT_FAST_CORES
+void apply_thread_affinity(Thread& th);  // on its own host thread
+// Before the kernel writes into the program's memory in a way that must not fault.
+void about_to_write(u64 addr, u64 len);
 std::shared_ptr<Process> process_ref();
-extern thread_local Thread* t_self;
+extern constinit thread_local Thread* t_self;
 
 // A Windows system call in progress.
 struct Call {
@@ -105,11 +146,21 @@ struct Call {
     Thread* th;
     bool replaced = false;  // handler loaded a new context; x0 must not be overwritten
 
+    u64& result() { return uc_result(uc); }
+    u64 sp() const { return uc_sp(uc); }
+#ifdef __x86_64__
+    // As a function's, with the first one moved to where the instruction leaves it. The others are behind the return address into
+    // the program and the room that it keeps for the first four.
+    u64 arg(int i) {
+        static constexpr int kFirst[] = {REG_R10, REG_RDX, REG_R8, REG_R9};
+        return i < 4 ? greg(uc, kFirst[i]) : *reinterpret_cast<u64*>(sp() + 8 + static_cast<u64>(i) * 8);
+    }
+#else
     u64& x(int i) { return reinterpret_cast<u64*>(uc->uc_mcontext.regs)[i]; }
-    u64 sp() const { return uc->uc_mcontext.sp; }
     u64 arg(int i) {
         return i < 8 ? x(i) : *reinterpret_cast<u64*>(uc->uc_mcontext.sp + static_cast<u64>(i - 8) * 8 + (g_ec ? 16 : 0));
     }
+#endif
     u32 arg32(int i) { return static_cast<u32>(arg(i)); }
     // A BOOLEAN: only its low byte is defined, the rest of the register or stack slot is garbage.
     bool flag(int i) { return static_cast<u8>(arg(i)) != 0; }
@@ -124,8 +175,8 @@ void trap_report_init();  // SIGUSR2 makes a thread log where it is
 // Per-thread setup: alternate signal stack and host x18 area.
 void trap_thread_init(Thread* th);
 
-// Starts a Windows thread at ntdll!LdrInitializeThunk; never returns.
-[[noreturn]] void run_initial_thread(Thread* th, const Context& ctx);
+// Runs a Windows thread from ntdll!LdrInitializeThunk to its end. Does not return for the first one of the process.
+void run_initial_thread(Thread* th, const Context& ctx);
 // Creates a host thread for a Windows thread.
 NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 stack_reserve, u64 stack_commit,
                        std::shared_ptr<Thread>& out);
@@ -138,12 +189,16 @@ NTSTATUS resume_thread(Thread& th, u32& previous);
 NTSTATUS thread_context(Thread& th, Context& out);
 NTSTATUS set_thread_context(Thread& th, const Context& in);
 void terminate_thread(const std::shared_ptr<Thread>& th, u32 status);
+// Another thread terminated it: its wait ends, unless it is the translator's, which must not keep its locks. wait_mutex() held.
+bool ends_in_call(const Thread& th);
 [[noreturn]] void exit_process(u32 status);
 // Child processes (nt/spawn.cpp): a handle's remote process, or null; starts a child's thread.
 std::shared_ptr<Process> remote_process(u64 handle);
 std::shared_ptr<Thread> remote_thread(const std::shared_ptr<Process>& p, u64 tid);
 std::shared_ptr<Thread> open_thread(u64 pid, u64 tid);  // of any process; pid may be 0. Null if there is none
+bool resume_remote(Process& p);
 void resume_remote(Thread& th);
+void impersonate_as(Thread& th, std::shared_ptr<Object> token);  // null: as itself again
 // Logs a backtrace and the general registers of a trapped context (addr: a fault address to describe, or 0).
 void dump_state(ucontext_t* uc, u64 addr);
 
@@ -159,8 +214,8 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
 // returns its x0. Up to 8 arguments.
 u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args);
 
-// Delivers one pending user APC if any. Returns true when the context was redirected.
-bool deliver_apc(ucontext_t* uc, u32 status_for_x0);
+// Delivers one pending user APC if any; the thread goes on with x0 after it. Returns true when the context was redirected.
+bool deliver_apc(ucontext_t* uc, u64 x0);
 
 struct NtdllEntry {
     u64 base = 0;
@@ -171,6 +226,7 @@ extern NtdllEntry g_ntdll;
 
 // Allocates a TEB and stack for a new thread.
 NTSTATUS setup_thread_memory(Thread* th, u64 stack_reserve, u64 stack_commit);
+void free_thread_memory(Thread* th);  // when it runs no more, or never did
 u64 next_client_id();
 
 // Live threads of this process, by thread id.

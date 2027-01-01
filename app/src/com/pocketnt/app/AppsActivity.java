@@ -151,6 +151,47 @@ public final class AppsActivity extends Activity {
         LinearLayout foot = new LinearLayout(this);
         foot.setGravity(Gravity.CENTER_VERTICAL);
         foot.setPadding(dp(20), dp(6), dp(20), dp(6));
+        LinearLayout files = new LinearLayout(this);
+        files.setGravity(Gravity.CENTER_VERTICAL);
+        files.setPadding(dp(12), 0, dp(12), 0);
+        files.setBackground(touched());
+        files.addView(symbol(R.drawable.ic_folder, ink), new LinearLayout.LayoutParams(dp(20), dp(20)));
+        TextView folder = text(13, ink);
+        folder.setText(R.string.apps_files);
+        folder.setPadding(dp(10), 0, 0, 0);
+        files.addView(folder);
+        files.setOnClickListener(v -> startActivity(new Intent(this, FilesActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+        LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(-2, dp(44));
+        fp.setMarginEnd(dp(6));
+        foot.addView(files, fp);
+        LinearLayout tasks = new LinearLayout(this);
+        tasks.setGravity(Gravity.CENTER_VERTICAL);
+        tasks.setPadding(dp(12), 0, dp(12), 0);
+        tasks.setBackground(touched());
+        tasks.addView(symbol(R.drawable.ic_menu_chip, ink), new LinearLayout.LayoutParams(dp(20), dp(20)));
+        TextView task = text(13, ink);
+        task.setText(R.string.bar_taskmgr);
+        task.setPadding(dp(10), 0, 0, 0);
+        tasks.addView(task);
+        tasks.setOnClickListener(v -> {
+            startActivity(new Intent(this, MainActivity.class).putExtra("tasks", true));
+        });
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(-2, dp(44));
+        tp.setMarginEnd(dp(6));
+        foot.addView(tasks, tp);
+        LinearLayout tests = new LinearLayout(this);
+        tests.setGravity(Gravity.CENTER_VERTICAL);
+        tests.setPadding(dp(12), 0, dp(12), 0);
+        tests.setBackground(touched());
+        tests.addView(symbol(R.drawable.ic_menu_display, ink), new LinearLayout.LayoutParams(dp(20), dp(20)));
+        TextView test = text(13, ink);
+        test.setText(R.string.apps_test);
+        test.setPadding(dp(10), 0, 0, 0);
+        tests.addView(test);
+        tests.setOnClickListener(v -> askTest());
+        LinearLayout.LayoutParams ep = new LinearLayout.LayoutParams(-2, dp(44));
+        ep.setMarginEnd(dp(6));
+        foot.addView(tests, ep);
         LinearLayout desktop = new LinearLayout(this);
         desktop.setGravity(Gravity.CENTER_VERTICAL);
         desktop.setPadding(dp(12), 0, dp(12), 0);
@@ -332,12 +373,26 @@ public final class AppsActivity extends Activity {
 
     private View program(View v, WindowsApps.App a) {
         v.setBackground(touched());
-        v.setOnClickListener(x -> startActivity(ProgramActivity.starter(this, a)));
+        v.setOnClickListener(x -> ProgramOptions.ask(this, a.path, a.name, ProgramActivity.back(ProgramActivity.starter(this, a), this)));
         v.setOnLongClickListener(x -> {
-            ProgramActivity.pin(this, a.path, a.name, a.icon, ProgramActivity.starter(this, a));
+            ProgramActivity.pin(this, a.path, a.name, a.icon, ProgramOptions.apply(this, a.path, ProgramActivity.starter(this, a)));
             return true;
         });
         return v;
+    }
+
+    /** A graphical speed test, seen with ARM64, x64 and x86. */
+    private void askTest() {
+        String[] names = {getString(R.string.test_arm64), getString(R.string.test_x64), getString(R.string.test_x86)};
+        String[] kinds = {"arm64", "x64", "x86"};
+        new AlertDialog.Builder(this).setTitle(R.string.apps_test).setItems(names, (d, which) -> {
+            String exe = "C:\\ProgramData\\PocketNT\\Tests\\bench-" + kinds[which] + ".exe";
+            if (!new File(Session.get(this).kernel.root(), "ProgramData/PocketNT/Tests/bench-" + kinds[which] + ".exe").isFile()) {
+                android.widget.Toast.makeText(this, R.string.test_missing, android.widget.Toast.LENGTH_LONG).show();
+                return;
+            }
+            startActivity(ProgramActivity.back(ProgramActivity.starterPath(this, exe, exe, names[which]), this));
+        }).show();
     }
 
     private ImageView icon(WindowsApps.App a) {

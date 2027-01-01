@@ -5,12 +5,16 @@
 // which go away with the process that holds them. The n-th instance of a pipe has two:
 //   pocketnt-pipe.<session>.<hash of the name>.<n>    taken as long as the instance exists
 //   the same with "+" at the end                      listened on while a client may connect
+// While an end listens, its descriptor is the listening socket. A process that gets it then, by inheritance or by DuplicateHandle, gets a
+// channel to the one that it comes from: whoever takes the client sends the others its socket over that.
 // A pipe whose type is "message" uses SOCK_SEQPACKET, which keeps messages apart.
 //
 // Lock order: PipeInstance::mu is a leaf, taken inside the network thread's.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -35,7 +39,7 @@
 namespace pn {
 
 constexpr NTSTATUS PIPE_NOT_AVAILABLE = 0xC00000AC, PIPE_CONNECTED = 0xC00000B2,
-                   PIPE_LISTENING = 0xC00000B3, PIPE_DISCONNECTED = 0xC00000B0, PIPE_CLOSING = 0xC00000B1,
+                   PIPE_LISTENING = 0xC00000B3, PIPE_EMPTY = 0xC00000D9, PIPE_DISCONNECTED = 0xC00000B0, PIPE_CLOSING = 0xC00000B1,
                    PIPE_IS_BROKEN = 0xC000014B, INSTANCE_NOT_AVAILABLE = 0xC00000AB, WAIT_TIMED_OUT = 0xC00000B5,
                    MESSAGE_CUT = 0x80000005;
 
@@ -50,8 +54,10 @@ struct PipeInstance {
     bool messages = false;
     u32 max_instances = 0;
     u32 in_quota = 0, out_quota = 0;
+    std::vector<int> peers;  // channels to the other processes that have it, while it listens
 
     ~PipeInstance() {
+        for (int p : peers) ::close(p);
         if (client_fd >= 0) ::close(client_fd);
         if (marker >= 0) ::close(marker);
     }
@@ -66,17 +72,21 @@ std::atomic<u32> g_serial{0};
 std::mutex g_anonymous_mu;
 std::map<std::u16string, std::weak_ptr<PipeInstance>> g_anonymous;
 
+// Other names of the pipe of lsass, as the registry has them for the driver (Services\Npfs\Aliases).
+std::u16string folded(const std::u16string& name) {
+    std::u16string up = fold(name);
+    for (const char16_t* alias : {u"LSARPC", u"SAMR", u"NETLOGON"})
+        if (up == alias) up = u"LSASS";
+    return up;
+}
+
 std::string address_base(const std::u16string& name) {
     static const u64 session = [] {
         struct stat sb;
         return fstat(win32k::kSessionFd, &sb) == 0 ? static_cast<u64>(sb.st_ino) : static_cast<u64>(getpid());
     }();
-    std::u16string upper = upcase(name);
-    // Other names of the pipe of lsass, as the registry has them for the driver (Services\Npfs\Aliases).
-    for (const char16_t* alias : {u"LSARPC", u"SAMR", u"NETLOGON"})
-        if (upper == alias) upper = u"LSASS";
     u64 h = 0xCBF29CE484222325;
-    for (char16_t ch : upper) h = (h ^ ch) * 0x100000001B3;
+    for (char16_t ch : folded(name)) h = (h ^ ch) * 0x100000001B3;
     char buf[80];
     std::snprintf(buf, sizeof buf, "pocketnt-pipe.%llx.%016llx.", static_cast<unsigned long long>(session),
                   static_cast<unsigned long long>(h));
@@ -108,6 +118,71 @@ bool address_taken(const std::string& name) {
     return s < 0 && errno == EADDRINUSE;
 }
 
+// The names of the session's pipes, for who lists them: an address has only a hash of one. A name stays when its pipe is gone, until
+// its place is needed.
+struct PipeNames {
+    win32k::ShmLock lock;
+    u32 count = 0;
+    struct Name {
+        u16 length;
+        u16 top;  // one more than the highest number that an instance has had
+        char16_t text[256];
+        std::u16string str() const { return std::u16string(text, length); }
+    } names[512];
+
+    u32 find(const std::u16string& name) const {  // count if it is not there
+        const std::u16string up = folded(name);
+        u32 at = 0;
+        while (at < count && folded(names[at].str()) != up) ++at;
+        return at;
+    }
+};
+
+u32 instances(const std::u16string& name, u32 top) {
+    const std::string base = address_base(name);
+    u32 n = 0;
+    for (u32 i = 0; i < top; ++i) n += address_taken(base + std::to_string(i));
+    return n;
+}
+
+// How many numbers a client has to look at. The one that listens can be behind many that are free: they were of clients that have gone.
+u32 numbers(const std::u16string& name) {
+    PipeNames& all = win32k::shared_state<PipeNames>(win32k::SLOT_PIPES);
+    all.lock.lock();
+    const u32 at = all.find(name);
+    // The list has an end, so a pipe can be there without being in it. If there is room, it is one that is only being made.
+    const u32 top = at < all.count ? all.names[at].top : name.size() > 256 || all.count == std::size(all.names) ? kMaxInstances : 4;
+    all.lock.unlock();
+    return top;
+}
+
+void remember_name(const std::u16string& name, u32 number) {
+    if (name.empty() || name.size() > 256) return;
+    PipeNames& all = win32k::shared_state<PipeNames>(win32k::SLOT_PIPES);
+    all.lock.lock();
+    u32 at = all.find(name);
+    if (at < all.count) {
+        PipeNames::Name& n = all.names[at];
+        const u32 top = std::max<u32>(n.top, number + 1);
+        if (instances(name, top) > 1) {  // it stays as its first instance has it
+            n.top = static_cast<u16>(top);
+            all.lock.unlock();
+            return;
+        }
+    }
+    if (at == std::size(all.names)) {
+        at = 0;
+        while (at < all.count && instances(all.names[at].str(), all.names[at].top)) ++at;
+    }
+    if (at < std::size(all.names)) {
+        std::memcpy(all.names[at].text, name.data(), name.size() * 2);
+        all.names[at].length = static_cast<u16>(name.size());
+        all.names[at].top = static_cast<u16>(number + 1);
+        all.count = std::max(all.count, at + 1);
+    }
+    all.lock.unlock();
+}
+
 void size_buffers(int fd, bool messages) {
     if (!messages) return;  // a message has to fit
     int n = 1 << 20;
@@ -128,6 +203,40 @@ int listener(const std::string& address, bool messages) {
     return -1;
 }
 
+bool listens(const std::string& address) {
+    for (int i = 0; i < 20; ++i) {  // a client that waits for the name may hold it for a moment
+        bool taken = false;
+        for (int type : {SOCK_STREAM, SOCK_SEQPACKET}) {  // each type has names of its own
+            int s = bound_socket(type, address + "+");
+            if (s < 0) taken = true;
+            else ::close(s);
+        }
+        if (!taken) return false;
+        ::usleep(500);
+    }
+    return true;
+}
+
+// An instance from another process does not hold its address: a later one may have it by now. Clients look at all of them.
+bool own_address(PipeInstance& p, const std::u16string& name) {
+    if (p.marker >= 0) return true;
+    const std::string base = address_base(name);
+    for (u32 i = 0; i < kMaxInstances; ++i) {
+        const std::string address = base + std::to_string(i);
+        int s = bound_socket(SOCK_DGRAM, address);
+        if (s < 0) continue;
+        if (listens(address)) {
+            ::close(s);
+            continue;
+        }
+        p.marker = s;
+        p.address = address;
+        remember_name(name, i);
+        return true;
+    }
+    return false;
+}
+
 std::shared_ptr<File> pipe_file(int fd, const std::u16string& name, u32 options, bool messages) {
     auto f = make_fd_file(-1, false, Device::Pipe);
     attach_endpoint(*f, fd);
@@ -137,15 +246,70 @@ std::shared_ptr<File> pipe_file(int fd, const std::u16string& name, u32 options,
     return f;
 }
 
-// Takes the client that waits at a listening server end, if there is one.
+bool send_fd(int channel, int fd) {
+    char ch = 0;
+    iovec v{&ch, 1};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+    msghdr m{};
+    m.msg_iov = &v;
+    m.msg_iovlen = 1;
+    m.msg_control = control;
+    m.msg_controllen = sizeof control;
+    cmsghdr* h = CMSG_FIRSTHDR(&m);
+    h->cmsg_level = SOL_SOCKET;
+    h->cmsg_type = SCM_RIGHTS;
+    h->cmsg_len = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(h), &fd, sizeof fd);
+    return ::sendmsg(channel, &m, MSG_DONTWAIT | MSG_NOSIGNAL) == 1;
+}
+
+int receive_fd(int channel) {
+    char ch;
+    iovec v{&ch, 1};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+    msghdr m{};
+    m.msg_iov = &v;
+    m.msg_iovlen = 1;
+    m.msg_control = control;
+    m.msg_controllen = sizeof control;
+    if (::recvmsg(channel, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC) != 1) return -1;
+    cmsghdr* h = CMSG_FIRSTHDR(&m);
+    if (!h || h->cmsg_type != SCM_RIGHTS) return -1;
+    int fd;
+    std::memcpy(&fd, CMSG_DATA(h), sizeof fd);
+    return fd;
+}
+
+// Takes the client that waits at a listening server end, if there is one, or gets it from another process that has the same end.
 bool accept_client(File& f) {
     if (!f.pipe) return true;
     std::lock_guard lk(f.pipe->mu);
+    auto& peers = f.pipe->peers;
     if (f.pipe->state != PipeState::Listening) return f.pipe->state == PipeState::Connected;
-    int s = ::accept4(f.fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    int s = -1, from = -1;
+    for (int tries = 0;; ++tries) {
+        s = ::accept4(f.fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (s >= 0 || peers.empty()) break;
+        const bool taken = errno == EINVAL;  // it was shut down: somebody has the client, and is about to send it
+        for (int p : peers)
+            if (s < 0 && (s = receive_fd(p)) >= 0) from = p;
+        if (s >= 0) break;
+        if (tries >= (taken ? 1000 : 2)) {
+            if (taken) f.pipe->state = PipeState::Disconnected;
+            break;
+        }
+        ::usleep(taken ? 1000 : 100);
+    }
     if (s < 0) return false;
+    // No other client may come to it, and whoever waits for this one wakes up.
+    if (from < 0 && !peers.empty()) ::shutdown(f.fd, SHUT_RDWR);
     fcntl(s, F_SETFL, 0);
     size_buffers(s, f.messages);
+    for (int p : peers) {
+        if (p != from) send_fd(p, s);
+        ::close(p);
+    }
+    peers.clear();
     ::dup3(s, f.fd, O_CLOEXEC);  // which stops the listening
     ::close(s);
     f.pipe->state = PipeState::Connected;
@@ -169,7 +333,179 @@ long next_message(int fd) {
     }
 }
 
-bool read_once(File& f, u64 buf, u32 len, NTSTATUS& s, u64& info) {
+// ---- long writes --------------------------------------------------------------------------
+// On Windows all of what one call writes is there for a reader at once, however much it is, and programs rely on it: they read a
+// length and then take what one more call gives for the whole. A Linux socket gets long data in pieces. So who writes some says so
+// here, and a reader that got less than it wants waits for the rest.
+
+//
+// It is the other way round for a read that waits already when somebody writes: it ends with what that one write brings, even if the
+// next one follows at once. Git reads a line that way, two bytes at a time, and lost the first byte of what came behind it. A socket
+// does not say where a write ends, so who waits says so here, too, and the first to write leaves its length there.
+
+struct PipeWrites {
+    struct Slot {
+        std::atomic<i32> pid;  // of the host; 0: free
+        std::atomic<u64> pipe;
+    } slot[256];
+    struct Waiting {  // all but the lock is under the lock
+        i32 pid;
+        u32 first;  // how much the first write brings, 0 before it
+        u64 pipe;
+    };
+    struct Bucket {
+        std::atomic<i32> lock;  // the host's id of the process that has it
+        Waiting reader[4];
+    } bucket[256];
+};
+constexpr u32 kOnePiece = 2048;  // Linux does not split what is this short
+
+PipeWrites& pipe_writes() { return win32k::shared_state<PipeWrites>(win32k::SLOT_PIPE_WRITES); }
+
+// A connection and its direction, the same number at both ends. 0 if it has no address.
+u64 direction_of(const File& f, bool writes) {
+    sockaddr_un a;
+    socklen_t n = sizeof a;
+    const bool server = f.pipe != nullptr;
+    if ((server ? ::getsockname : ::getpeername)(f.fd, reinterpret_cast<sockaddr*>(&a), &n) != 0) return 0;
+    const size_t head = offsetof(sockaddr_un, sun_path);
+    if (n <= head + 1) return 0;
+    u64 h = 0xCBF29CE484222325;
+    for (size_t i = 1; i < n - head; ++i) h = (h ^ static_cast<u8>(a.sun_path[i])) * 0x100000001B3;
+    return (h << 1 | (server == writes)) | u64{1} << 63;
+}
+
+class LongWrite {
+public:
+    LongWrite(const File& f, u32 len) {
+        const u64 pipe = len > kOnePiece && !f.messages ? direction_of(f, true) : 0;
+        if (!pipe) return;
+        for (auto& s : pipe_writes().slot) {
+            i32 old = s.pid.load();
+            if (old && (::kill(old, 0) == 0 || errno == EPERM)) continue;
+            if (!s.pid.compare_exchange_strong(old, getpid())) continue;
+            s.pipe.store(pipe);
+            mine_ = &s;
+            return;
+        }
+    }
+    ~LongWrite() {
+        if (!mine_) return;
+        mine_->pipe.store(0);
+        mine_->pid.store(0);
+    }
+    LongWrite(const LongWrite&) = delete;
+    LongWrite& operator=(const LongWrite&) = delete;
+
+private:
+    PipeWrites::Slot* mine_ = nullptr;
+};
+
+bool process_gone(i32 pid) { return ::kill(pid, 0) != 0 && errno == ESRCH; }
+
+// Held for a look and a call that does not wait. The innermost lock.
+class WaitingLock {
+public:
+    explicit WaitingLock(u64 pipe) : b_(pipe_writes().bucket[(pipe ^ pipe >> 17) % std::size(pipe_writes().bucket)]) {
+        for (u32 n = 1;; ++n) {
+            i32 owner = 0;
+            if (b_.lock.compare_exchange_weak(owner, getpid(), std::memory_order_acquire)) return;
+            if (n % 64 == 0) sched_yield();
+            if (n % 65536 == 0 && owner && process_gone(owner)) b_.lock.compare_exchange_strong(owner, 0);
+        }
+    }
+    ~WaitingLock() { b_.lock.store(0, std::memory_order_release); }
+    WaitingLock(const WaitingLock&) = delete;
+    WaitingLock& operator=(const WaitingLock&) = delete;
+    PipeWrites::Waiting* find(u64 pipe) {
+        for (auto& w : b_.reader)
+            if (w.pid && w.pipe == pipe) return &w;
+        return nullptr;
+    }
+    PipeWrites::Waiting* add(u64 pipe) {
+        if (auto* w = find(pipe); w && !process_gone(w->pid)) return nullptr;  // two that read at once: either may get it
+        for (auto& w : b_.reader)
+            if (!w.pid || w.pipe == pipe || process_gone(w.pid)) return w = {getpid(), 0, pipe}, &w;
+        return nullptr;
+    }
+
+private:
+    PipeWrites::Bucket& b_;
+};
+
+// A read from a pipe of bytes, which may have to wait.
+class WaitingRead {
+public:
+    explicit WaitingRead(const File& f) : pipe_(f.messages ? 0 : direction_of(f, false)) {}
+    ~WaitingRead() {
+        if (!mine_) return;
+        WaitingLock lk(pipe_);
+        mine_->pid = 0;
+    }
+    WaitingRead(const WaitingRead&) = delete;
+    WaitingRead& operator=(const WaitingRead&) = delete;
+
+    // As recv. len becomes less if the write that ended the wait is shorter.
+    ssize_t take(int fd, void* to, u32& len) {
+        if (!pipe_) return ::recv(fd, to, len, MSG_DONTWAIT);
+        WaitingLock lk(pipe_);
+        if (mine_ && mine_->first) len = std::min(len, mine_->first);
+        const ssize_t n = ::recv(fd, to, len, MSG_DONTWAIT);
+        const int error = errno;
+        if (n < 0 && error == EAGAIN) {
+            if (!mine_) mine_ = lk.add(pipe_);
+        } else if (mine_ && !(n < 0 && error == EINTR)) {
+            mine_->pid = 0;
+            mine_ = nullptr;
+        }
+        errno = error;
+        return n;
+    }
+
+private:
+    const u64 pipe_;
+    PipeWrites::Waiting* mine_ = nullptr;
+};
+
+// The first piece of a write, as send. Who waits for it learns how long all of it is.
+ssize_t begin_write(const File& f, const void* from, u32 len) {
+    const u64 pipe = f.messages ? 0 : direction_of(f, true);
+    if (!pipe) return ::send(f.fd, from, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+    WaitingLock lk(pipe);
+    const ssize_t n = ::send(f.fd, from, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+    const int error = errno;
+    if (auto* w = n > 0 ? lk.find(pipe) : nullptr; w && !w->first) w->first = len;
+    errno = error;
+    return n;
+}
+
+// Whether somebody is at it. Not for the network thread if it is this process: it would wait for itself.
+bool being_written(u64 pipe, bool sync) {
+    for (auto& s : pipe_writes().slot)
+        if (s.pipe.load() == pipe) {
+            const i32 pid = s.pid.load();
+            if (pid && (sync || pid != getpid())) return true;
+        }
+    return false;
+}
+
+void rest_of_write(File& f, u64 buf, u32 len, u64& got, bool sync) {
+    const u64 pipe = direction_of(f, false);
+    // The writer runs: whenever the socket is full there is something to read. The limit is for one that was stopped or killed.
+    for (int idle = 0; pipe && got < len && idle < 100;) {
+        const bool more = being_written(pipe, sync);  // looked at first: what was written before it ended is there
+        const ssize_t n = ::recv(f.fd, gp<void>(buf + got), len - got, MSG_DONTWAIT);
+        if (n > 0) {
+            got += static_cast<u64>(n), idle = 0;
+            continue;
+        }
+        if (n == 0 || !more) return;
+        pollfd p{f.fd, POLLIN, 0};
+        if (::poll(&p, 1, 1) == 0) ++idle;
+    }
+}
+
+bool read_once(File& f, u64 buf, u32 len, NTSTATUS& s, u64& info, bool sync, WaitingRead* waiting = nullptr) {
     std::lock_guard lk(f.mu);
     s = st::SUCCESS;
     if (!f.rest.empty()) {
@@ -199,11 +535,12 @@ bool read_once(File& f, u64 buf, u32 len, NTSTATUS& s, u64& info) {
         return size != -1;
     }
     for (;;) {
-        ssize_t n = ::recv(f.fd, gp<void>(buf), len, MSG_DONTWAIT);
+        ssize_t n = waiting ? waiting->take(f.fd, gp<void>(buf), len) : ::recv(f.fd, gp<void>(buf), len, MSG_DONTWAIT);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && errno == EAGAIN) return false;
         if (n <= 0) s = n < 0 && errno == EFAULT ? st::ACCESS_VIOLATION : PIPE_IS_BROKEN;
         else info = static_cast<u64>(n);
+        if (info && info < len && !f.messages) rest_of_write(f, buf, len, info, sync);
         return true;
     }
 }
@@ -211,7 +548,7 @@ bool read_once(File& f, u64 buf, u32 len, NTSTATUS& s, u64& info) {
 bool write_once(File& f, u64 buf, u32 len, u64& sent, NTSTATUS& s) {
     s = st::SUCCESS;
     while (sent < len) {
-        ssize_t n = ::send(f.fd, gp<void>(buf + sent), len - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+        ssize_t n = sent ? ::send(f.fd, gp<void>(buf + sent), len - sent, MSG_DONTWAIT | MSG_NOSIGNAL) : begin_write(f, gp<void>(buf), len);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && errno == EAGAIN) return false;
         if (n < 0) return s = errno == EFAULT ? st::ACCESS_VIOLATION : errno == EMSGSIZE ? 0xC0000206u : PIPE_CLOSING, true;
@@ -233,11 +570,23 @@ NTSTATUS finish_now(Call& c, const std::shared_ptr<File>& f, NTSTATUS s, u64 inf
 
 }  // namespace
 
+std::vector<std::pair<std::u16string, u32>> pipe_list() {
+    PipeNames& all = win32k::shared_state<PipeNames>(win32k::SLOT_PIPES);
+    std::vector<std::pair<std::u16string, u32>> found;
+    all.lock.lock();
+    for (u32 i = 0; i < all.count; ++i) found.push_back({all.names[i].str(), all.names[i].top});
+    all.lock.unlock();
+    for (auto& [name, n] : found) n = instances(name, n);
+    std::erase_if(found, [](const auto& p) { return !p.second; });
+    return found;
+}
+
 NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::shared_ptr<File>& out) {
-    if (name.empty()) {  // the file system root, which CreatePipe creates its pipe relative to
+    // The file system root, which CreatePipe creates its pipe relative to, or a folder, which is made for the pipes of an AppContainer.
+    if (name.empty() || options & FILE_DIRECTORY_FILE) {
         out = make_fd_file(-1, false, Device::Pipe);
         out->pipe_dir = true;
-        out->nt_path = kRoot;
+        out->nt_path = std::u16string(kRoot) + name;
         out->options = options;
         return st::SUCCESS;
     }
@@ -254,8 +603,7 @@ NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::sha
     }
     std::string base = address_base(name);
     bool any = false;
-    u32 missing = 0;
-    for (u32 i = 0; i < kMaxInstances && missing < 4; ++i) {
+    for (u32 i = 0, top = numbers(name); i < top; ++i) {
         std::string address = base + std::to_string(i);
         for (int type : {SOCK_STREAM, SOCK_SEQPACKET}) {
             int s = ::socket(AF_UNIX, type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -271,8 +619,7 @@ NTSTATUS pipe_open(const std::u16string& name, u32 access, u32 options, std::sha
             }
             ::close(s);
         }
-        if (address_taken(address)) any = true, missing = 0;
-        else ++missing;
+        any = any || address_taken(address);
     }
     if (!any && upcase(name) == u"WKSSVC" && win32k::want_services()) {  // it starts when it is asked for
         static std::atomic<bool> gave_up{false};
@@ -313,6 +660,10 @@ NTSYS(NtCreateNamedPipeFile) {
         name = widen(buf);
         int sv[2];
         if (socketpair(AF_UNIX, (messages ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC, 0, sv) != 0) return st::INSUFFICIENT_RESOURCES;
+        // An address that Linux chooses, by which both ends know the pipe (direction_of).
+        const sockaddr_un any{.sun_family = AF_UNIX};
+        ::bind(sv[0], reinterpret_cast<const sockaddr*>(&any), sizeof any.sun_family);
+        pipe_writes();
         fd = sv[0];
         inst->client_fd = sv[1];
         inst->state = PipeState::Connected;
@@ -323,10 +674,14 @@ NTSYS(NtCreateNamedPipeFile) {
         std::string base = address_base(name);
         bool only = c.arg32(5) == 2;  // FILE_CREATE: the first instance or none
         u32 limit = only ? 1 : std::min(inst->max_instances, kMaxInstances);
+        u32 number = 0;
         for (u32 i = 0; i < limit && inst->marker < 0; ++i) {
+            number = i;
             inst->address = base + std::to_string(i);
             inst->marker = bound_socket(SOCK_DGRAM, inst->address);
             if (inst->marker < 0 && errno != EADDRINUSE) return st::INSUFFICIENT_RESOURCES;
+            // Its maker may have handed that instance on and closed it. It listens all the same.
+            if (inst->marker >= 0 && listens(inst->address)) ::close(std::exchange(inst->marker, -1));
         }
         if (inst->marker < 0) return only ? st::ACCESS_DENIED : INSTANCE_NOT_AVAILABLE;
         // RPC keeps an instance that can neither be read nor written, so that the name stays its own. No client is to get it.
@@ -337,9 +692,12 @@ NTSYS(NtCreateNamedPipeFile) {
             inst->state = PipeState::Disconnected;
         }
         if (fd < 0) return st::INSUFFICIENT_RESOURCES;
+        remember_name(name, number);
+        pipe_writes();  // made here, before anybody needs it under a lock
     }
     auto f = pipe_file(fd, name, c.arg32(6), messages);
     f->read_messages = c.arg32(8) & 1;
+    f->no_wait = c.arg32(9) & 1;
     f->pipe = inst;
     f->access = c.arg32(1);
     u64 attrs = c.arg(2);
@@ -354,60 +712,94 @@ NTSTATUS pipe_read(Call& c, const std::shared_ptr<File>& f, u64 buf, u32 len) {
         if (NTSTATUS s = not_connected(*f)) return s;
     NTSTATUS s = st::SUCCESS;
     u64 info = 0;
+    if (f->no_wait) return read_once(*f, buf, len, s, info, true) ? finish_now(c, f, s, info) : PIPE_EMPTY;
     if (f->synchronous()) {
-        while (!read_once(*f, buf, len, s, info)) wait_ready(f->fd, POLLIN);
+        WaitingRead waiting(*f);
+        while (!read_once(*f, buf, len, s, info, true, &waiting)) wait_ready(f->fd, POLLIN);
         return finish_now(c, f, s, info);
     }
-    return submit_io(c, f, POLLIN, [w = std::weak_ptr<File>(f), buf, len](NTSTATUS& rs, u64& ri, NTSTATUS end) {
+    return submit_io(c, f, POLLIN, [w = std::weak_ptr<File>(f), buf, len, waiting = std::make_shared<WaitingRead>(*f)](NTSTATUS& rs, u64& ri, NTSTATUS end) {
         auto file = w.lock();
         if (end || !file) return rs = end ? end : 0xC0000120, true;
-        return read_once(*file, buf, len, rs, ri);
+        return read_once(*file, buf, len, rs, ri, false, waiting.get());
     });
 }
 
 NTSTATUS pipe_write(Call& c, const std::shared_ptr<File>& f, u64 buf, u32 len) {
     if (f->pipe)
         if (NTSTATUS s = not_connected(*f)) return s;
-    if (f->synchronous()) {
+    if (f->synchronous() || f->no_wait) {
         NTSTATUS s = st::SUCCESS;
         u64 sent = 0;
+        const LongWrite here(*f, len);
+        if (f->no_wait) {  // what fits, which may be nothing: that is no error
+            if (!write_once(*f, buf, len, sent, s)) s = st::SUCCESS;
+            return finish_now(c, f, s, sent);
+        }
         while (!write_once(*f, buf, len, sent, s)) wait_ready(f->fd, POLLOUT);
         return finish_now(c, f, s, sent);
     }
-    return submit_io(c, f, POLLOUT, [w = std::weak_ptr<File>(f), buf, len, sent = u64{0}](NTSTATUS& rs, u64& ri, NTSTATUS end) mutable {
+    return submit_io(c, f, POLLOUT, [w = std::weak_ptr<File>(f), buf, len, sent = u64{0}, here = std::make_shared<LongWrite>(*f, len)](NTSTATUS& rs, u64& ri, NTSTATUS end) mutable {
         auto file = w.lock();
         bool ok = end || !file ? (rs = end ? end : 0xC0000120, true) : write_once(*file, buf, len, sent, rs);
         ri = sent;
+        if (ok) here.reset();
         return ok;
     });
 }
 
-std::string pipe_encode(const File& f) {
+std::u16string pipe_name(const File& f) {
+    const std::u16string_view root = kRoot, all = f.nt_path;
+    if (!all.starts_with(root) || all.substr(root.size()).starts_with(u"Anonymous.")) return u"\\";
+    return std::u16string(all.substr(root.size() - 1));
+}
+
+std::string pipe_encode(const File& f, int& channel) {
+    channel = -1;
     if (!f.sock) return "";
-    char head[3] = {'p', static_cast<char>('0' + f.messages), static_cast<char>('0' + f.read_messages)};
+    char head[3] = {'p', static_cast<char>('0' + f.messages), static_cast<char>('0' + (f.read_messages | f.no_wait << 1))};
     // A server's end: which instance it is, and whether a client is there.
     std::string server = "-";
     if (f.pipe) {
         std::lock_guard lk(f.pipe->mu);
         server = std::string(1, static_cast<char>('0' + static_cast<int>(f.pipe->state))) + f.pipe->address;
+        int sv[2];
+        if (f.pipe->state == PipeState::Listening && ::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) == 0) {
+            send_fd(sv[0], f.fd);
+            f.pipe->peers.push_back(sv[0]);
+            channel = sv[1];
+        }
     }
-    return std::string(head, 3) + server + '\n' + f.rest;
+    return std::string(head, 3) + server + '\n' + narrow(f.nt_path) + '\n' + f.rest;
 }
 
 void pipe_decode(File& f, const std::string& s) {
     if (s.size() < 3 || s[0] != 'p') return;  // a descriptor of the host's
-    attach_endpoint(f, f.fd);
-    f.messages = s[1] == '1';
-    f.read_messages = s[2] == '1';
     size_t end = s.find('\n', 3);
-    if (end == std::string::npos) return;
-    if (s[3] != '-') {
+    const bool server = end != std::string::npos && s[3] != '-';
+    if (server) {
         f.pipe = std::make_shared<PipeInstance>();
         f.pipe->state = static_cast<PipeState>(s[3] - '0');
         f.pipe->address = s.substr(4, end - 4);
-        f.pipe->messages = f.messages;
+        f.pipe->messages = s[1] == '1';
         // Whoever made it keeps the name taken for as long as they have it. After that, "+" does while it listens.
+        if (f.pipe->state == PipeState::Listening) {
+            if (int l = receive_fd(f.fd); l >= 0) {
+                f.pipe->peers.push_back(fcntl(f.fd, F_DUPFD_CLOEXEC, 3));
+                ::dup3(l, f.fd, O_CLOEXEC);
+                ::close(l);
+            }
+        }
     }
+    attach_endpoint(f, f.fd);
+    f.messages = s[1] == '1';
+    f.read_messages = (s[2] - '0') & 1;
+    f.no_wait = (s[2] - '0') & 2;
+    if (end == std::string::npos) return;
+    const size_t name = end + 1;
+    end = s.find('\n', name);
+    if (end == std::string::npos) return;
+    f.nt_path = widen(s.substr(name, end - name));  // some ask for the name of a pipe that they were given
     f.rest = s.substr(end + 1);
 }
 
@@ -417,7 +809,7 @@ bool pipe_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written, NTSTATUS& 
             written = 8;
             if (len < 8) return s = st::INFO_LENGTH_MISMATCH, true;
             gp<u32>(buf)[0] = f->read_messages;
-            gp<u32>(buf)[1] = 0;
+            gp<u32>(buf)[1] = f->no_wait;
             return s = st::SUCCESS, true;
         }
         case 24: {  // FilePipeLocalInformation
@@ -495,12 +887,9 @@ NTSTATUS wait_for_instance(u64 in, u32 in_len) {
     std::string base = address_base(name);
     for (;;) {
         bool any = false;
-        for (u32 i = 0, missing = 0; i < kMaxInstances && missing < 4; ++i) {
+        for (u32 i = 0, top = numbers(name); i < top; ++i) {
             std::string address = base + std::to_string(i);
-            if (!address_taken(address)) {
-                ++missing;
-                continue;
-            }
+            if (!address_taken(address)) continue;
             any = true;
             // Not one with somebody at the door already; there is no asking, so the client tries.
             int s = bound_socket(SOCK_STREAM, address + "+");
@@ -534,25 +923,34 @@ NTSTATUS pipe_fsctl(Call& c, const std::shared_ptr<File>& file, u32 code, u64 in
             {
                 std::lock_guard lk(f.pipe->mu);
                 if (f.pipe->state == PipeState::Disconnected) {
-                    int s = listener(f.pipe->address, f.messages);
-                    if (s < 0) return st::INSUFFICIENT_RESOURCES;
+                    int s = own_address(*f.pipe, f.nt_path.substr(std::u16string_view(kRoot).size())) ? listener(f.pipe->address, f.messages) : -1;
+                    if (s < 0) {
+                        PN_INFO("[pipe] %s: cannot listen again, errno %d", narrow(f.nt_path).c_str(), errno);
+                        return st::INSUFFICIENT_RESOURCES;
+                    }
                     ::dup3(s, f.fd, O_CLOEXEC);
                     ::close(s);
                     f.pipe->state = PipeState::Listening;
+                    if (f.no_wait) return st::SUCCESS;  // it can be connected to again; from the next call on it says that nobody has
                 } else if (f.pipe->state == PipeState::Connected) {
                     return next_message(f.fd) == -2 ? PIPE_CLOSING : PIPE_CONNECTED;
                 }
             }
             if (accept_client(f)) return PIPE_CONNECTED;
+            if (f.no_wait) return PIPE_LISTENING;
             completed = true;
             if (f.synchronous()) {
                 while (!accept_client(f)) wait_ready(f.fd, POLLIN);
                 return finish_now(c, file, st::SUCCESS, 0);
             }
-            return submit_io(c, file, POLLIN, [w = std::weak_ptr<File>(file)](NTSTATUS& rs, u64&, NTSTATUS end) {
+            return submit_io(c, file, POLLIN, [w = std::weak_ptr<File>(file), tid = gettid()](NTSTATUS& rs, u64&, NTSTATUS end) {
                 auto p = w.lock();
                 if (end || !p) return rs = end ? end : 0xC0000120, true;
-                return accept_client(*p);
+                if (!accept_client(*p)) return false;
+                // A client that comes just now, while this thread still asks, was there before: ConnectNamedPipe never succeeds
+                // at once, and UI Automation takes that for a failure without an error.
+                if (gettid() == tid) rs = PIPE_CONNECTED;
+                return true;
             });
         }
         case FSCTL_PIPE_DISCONNECT: {
@@ -576,13 +974,13 @@ NTSTATUS pipe_fsctl(Call& c, const std::shared_ptr<File>& file, u32 code, u64 in
             if (!nt_success(s)) return s;
             completed = true;
             if (f.synchronous()) {
-                while (!read_once(f, out, out_len, s, info)) wait_ready(f.fd, POLLIN);
+                while (!read_once(f, out, out_len, s, info, true)) wait_ready(f.fd, POLLIN);
                 return finish_now(c, file, s, info);
             }
             return submit_io(c, file, POLLIN, [w = std::weak_ptr<File>(file), out, out_len](NTSTATUS& rs, u64& ri, NTSTATUS end) {
                 auto p = w.lock();
                 if (end || !p) return rs = end ? end : 0xC0000120, true;
-                return read_once(*p, out, out_len, rs, ri);
+                return read_once(*p, out, out_len, rs, ri, false);
             });
         }
         case FSCTL_PIPE_WAIT: return wait_for_instance(in, in_len);
@@ -591,14 +989,16 @@ NTSTATUS pipe_fsctl(Call& c, const std::shared_ptr<File>& file, u32 code, u64 in
             auto t = make_token(0);
             t->impersonation = true;
             t->level = 2;
-            c.th->token = t;
+            impersonate_as(*c.th, t);
             return st::SUCCESS;
         }
         case FSCTL_PIPE_GET_PIPE_ATTRIBUTE:          // "ServerProcessId", "ServerSessionId"
         case FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE: {  // "ClientProcessId", "ClientSessionId"
             const std::string what(gp<char>(in), strnlen(gp<char>(in), in_len)), whose = code == FSCTL_PIPE_GET_PIPE_ATTRIBUTE ? "Server" : "Client";
             const bool session = what == whose + "SessionId";
-            if (!session && what != whose + "ProcessId") return st::OBJECT_NAME_NOT_FOUND;
+            // "ClientComputerName" is there only for a client from another computer. This answer means "the pipe is local"
+            // (ERROR_PIPE_LOCAL), and services that serve only this computer look for it: the workstation service does.
+            if (!session && what != whose + "ProcessId") return st::NOT_FOUND;
             if (out_len < 4) return st::BUFFER_TOO_SMALL;
             u64 pid = process().pid;
             if ((whose == "Server") != !!f.pipe) {  // the other end's

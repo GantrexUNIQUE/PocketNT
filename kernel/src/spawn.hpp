@@ -42,6 +42,7 @@ struct BootSpec {
     std::u16string environment;  // the whole block with its terminating NULs; empty: the default
     std::string window;          // parameters 0x88..0xAC as is: StartingX .. ShowWindowFlags
     u32 process_flags = 0;
+    u32 error_mode = 1;  // Process::error_mode
     u16 machine = 0;  // asked for; 0: what the program is first
     u64 std_in = 0, std_out = 0, std_err = 0, console = 0;
     std::vector<SpecHandle> handles;
@@ -54,6 +55,7 @@ struct BootSpec {
     u16 attr = 7;
     u32 in_cp = 0, out_cp = 0, in_mode = 0, out_mode = 0;
     std::u16string con_title;
+    u32 console_flags = 0;  // of the parameters: how kernelbase is to use the console, that of a pseudoconsole above all
     bool console_windows = false;  // consoles are windows here (g_config.console_windows)
     ConsoleState console_state() const { return {cursor_x, cursor_y, attr, in_cp, out_cp, in_mode, out_mode, con_title}; }
 };
@@ -77,9 +79,14 @@ void spawn_init(const std::vector<std::string>& kernel_args);
 int spawn_child(const std::vector<int>& fds);
 // Starts the process with the Vulkan driver, with these as its descriptors 0, 1 and 2.
 bool gpu_available();
+bool gpu_tried();  // the app, or the Mac's program, has made sure that it works before it started this
 int spawn_gpu(const std::vector<int>& fds);
+// Runs pntgpu --info, which asks the Vulkan driver what the phone's GPU is and writes it to
+// descriptor 1 before ending. `fds` are its descriptors 0, 1 and 2.
+int spawn_gpu_info(const std::vector<int>& fds);
 // Starts the Vulkan ICD daemon (pntvk) for Windows Vulkan programs.
 bool vulkan_available();
+bool vulkan_offered();  // whether programs are told of it: only with POCKETNT_VULKAN=1, until it does all that it says
 int spawn_vulkan(const std::vector<int>& fds);
 
 // ---- in a child ----
@@ -98,6 +105,9 @@ enum class RpcOp : u32 {
     GiveHandle,  // an object: puts it in its table
     ConsoleReference,  // its console, for a process that attaches to it
     ConsoleControl,    // (event): runs its console control handlers
+    Affinity,          // (mask): the CPU affinity of the process and all its threads
+    MapView,           // a section, (base, offset, size, type, prot, zero_bits)
+    UnmapView,         // (address, keep the placeholder)
 };
 
 // Descriptor numbers in a child: 0-2 the terminal, then these, then the inherited ones.

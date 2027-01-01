@@ -23,6 +23,8 @@ final class KeyRow extends HorizontalScrollView {
 
     private final List<TextView> buttons = new ArrayList<>();
     private final PanelView panel;
+    private final TextView close;
+    private Runnable onClose;
     private int ink;
 
     KeyRow(Context ctx, PanelView panel) {
@@ -30,9 +32,25 @@ final class KeyRow extends HorizontalScrollView {
         setHorizontalScrollBarEnabled(false);
         LinearLayout row = new LinearLayout(ctx);
         float d = getResources().getDisplayMetrics().density;
+        // A small x at the start, always in sight, to put the row away.
+        close = new TextView(ctx);
+        close.setText("\u00d7");
+        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        close.setGravity(Gravity.CENTER);
+        close.setMinWidth(Math.round(40 * d));
+        close.setPadding(Math.round(8 * d), 0, Math.round(8 * d), 0);
+        close.setFocusable(false);
+        close.setOnClickListener(v -> {
+            if (onClose != null) onClose.run();
+        });
+        row.addView(close, new LinearLayout.LayoutParams(-2, -1));
         for (int i = 0; i < KEYS.length; i++) {
             int key = KEYS[i];
-            TextView t = new TextView(ctx);
+            TextView t = key != -PanelView.WIN ? new TextView(ctx) : new TextView(ctx) {
+                @Override protected void onDraw(android.graphics.Canvas canvas) {
+                    drawWinKey(this, canvas);
+                }
+            };
             t.setText(NAMES[i]);
             t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
             t.setGravity(Gravity.CENTER);
@@ -42,7 +60,10 @@ final class KeyRow extends HorizontalScrollView {
             t.setOnClickListener(v -> {
                 if (key == COPY) panel.combo(0x11, 0x43);
                 else if (key == PASTE) panel.combo(0x11, 0x56);
-                else if (key < 0) panel.latch(-key);
+                else if (key == -PanelView.WIN && (panel.latched() & PanelView.WIN) != 0) {
+                    panel.latch(PanelView.WIN);
+                    panel.press(0x5B);
+                } else if (key < 0) panel.latch(-key);
                 else panel.press(key);
             });
             buttons.add(t);
@@ -55,10 +76,31 @@ final class KeyRow extends HorizontalScrollView {
         setVisibility(View.GONE);
     }
 
+    static void drawWinKey(TextView key, android.graphics.Canvas canvas) {
+        float cx = key.getWidth() / 2f, cy = key.getHeight() / 2f;
+        float size = Math.min(7 * key.getResources().getDisplayMetrics().density, Math.min(cx, cy) * .66f);
+        // A centered, single-line TextView can have a large negative scroll offset.
+        cx += key.getScrollX();
+        cy += key.getScrollY();
+        float gap = Math.max(.5f, size / 10);
+        android.graphics.Paint paint = key.getPaint();
+        paint.setColor(key.getCurrentTextColor());
+        canvas.drawRect(cx - size, cy - size, cx - gap, cy - gap, paint);
+        canvas.drawRect(cx + gap, cy - size, cx + size, cy - gap, paint);
+        canvas.drawRect(cx - size, cy + gap, cx - gap, cy + size, paint);
+        canvas.drawRect(cx + gap, cy + gap, cx + size, cy + size, paint);
+    }
+
+    /** What to do when the user taps the x: the activity puts the row away. */
+    void closeWith(Runnable r) {
+        onClose = r;
+    }
+
     /** In the colours of now. */
     void color() {
         setBackgroundColor(getContext().getColor(R.color.keys));
         ink = getContext().getColor(R.color.ink);
+        close.setTextColor(ink);
         for (TextView t : buttons) t.setTextColor(ink);
         showLatched();
     }

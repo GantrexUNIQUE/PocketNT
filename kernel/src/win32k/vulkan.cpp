@@ -14,15 +14,23 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <thread>
 #include <cerrno>
 #include <cstring>
 #include <ctime>
 #include <mutex>
 #include <vector>
 
+#include "../boot.hpp"
 #include "../log.hpp"
 #include "../spawn.hpp"
 #include "../vm.hpp"
+#include "draw.hpp"
+#include "gpu.hpp"
+#include "host.hpp"
+#include "internal.hpp"
+#include "window.hpp"
 
 namespace pn::win32k {
 
@@ -30,7 +38,24 @@ using namespace ::pntvk;
 
 namespace {
 
-std::mutex g_vk_mu;
+// Serves in the order of arrival. A thread that waits for a fence asks again every few milliseconds, and a std::mutex could let it in
+// each time while the others stood still.
+class TurnLock {
+public:
+    void lock() {
+        const u32 mine = next_++;
+        for (u32 now; (now = serving_) != mine;) serving_.wait(now);
+    }
+    void unlock() {
+        ++serving_;
+        serving_.notify_all();
+    }
+
+private:
+    std::atomic<u32> next_{0}, serving_{0};
+};
+
+TurnLock g_vk_mu;
 int g_vk_sock = -1;
 Header* g_vk_header = nullptr;
 u64 g_vk_ring_at = 0;
@@ -101,9 +126,17 @@ NTSTATUS vk_connect(Escape& e) {
         }
         const timeval patience{10, 0};  // a daemon that hangs is one that is lost
         setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof patience);
-        int pid = spawn_vulkan({sv[1], mem, log_fd()});
+        int dv[2] = {-1, -1};
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, dv) != 0) {
+            ::close(sv[0]); ::close(sv[1]); ::close(mem);
+            return st::INSUFFICIENT_RESOURCES;
+        }
+        int pid = spawn_vulkan({sv[1], mem, log_fd(), dv[1]});
         ::close(sv[1]);
         ::close(mem);
+        ::close(dv[1]);
+        if (pid >= 0) std::thread(direct_serve, dv[0]).detach();
+        else ::close(dv[0]);
         if (pid < 0) {
             ::close(sv[0]);
             return st::UNSUCCESSFUL;
@@ -113,6 +146,7 @@ NTSTATUS vk_connect(Escape& e) {
         g_vk_ring_at = base;
         g_vk_header = reinterpret_cast<Header*>(base);
     }
+    gpu_stats_note_api(current_pid(), 3);  // Vulkan
     if (!wait_vk_word(&g_vk_header->ready, 0, 5000) || __atomic_load_n(&g_vk_header->lost, __ATOMIC_ACQUIRE)) {
         logf("[vulkan] daemon did not start");
         mark_lost_locked();
@@ -161,6 +195,7 @@ NTSTATUS vk_map_memory_fd(Escape& e) {
     if (!nt_success(s)) return s;
     e.b = id;
     e.p = base;
+    gpu_stats_add_memory(current_pid(), size, 0, size);
     return st::SUCCESS;
 }
 
@@ -183,6 +218,7 @@ NTSTATUS vk_query(Escape& e) {
     if (qb->in_size) std::memcpy(send_buf.data() + sizeof(hdr), gp<const void>(qb->in_ptr), qb->in_size);
 
     if (send(g_vk_sock, send_buf.data(), send_buf.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(send_buf.size())) {
+        logf("[vk] query op=%u: send to the daemon failed", qb->op);
         mark_lost_locked();
         return st::UNSUCCESSFUL;
     }
@@ -193,6 +229,7 @@ NTSTATUS vk_query(Escape& e) {
         got = recv(g_vk_sock, recv_buf.data(), recv_buf.size(), 0);
     } while (got < 0 && errno == EINTR);
     if (got < static_cast<ssize_t>(sizeof(ControlReply))) {
+        logf("[vk] query op=%u: no reply from the daemon (got=%d, errno %d)", qb->op, static_cast<int>(got), errno);
         mark_lost_locked();
         return st::UNSUCCESSFUL;
     }
@@ -200,16 +237,41 @@ NTSTATUS vk_query(Escape& e) {
     ControlReply reply{};
     std::memcpy(&reply, recv_buf.data(), sizeof(reply));
     if (reply.status < 0) {
+        logf("[vk] query op=%u: daemon error %d", qb->op, static_cast<int>(reply.status));
         qb->bytes_written = 0;
         return st::UNSUCCESSFUL;
     }
     const u32 avail = static_cast<u32>(got - static_cast<ssize_t>(sizeof(ControlReply)));
     if (reply.size > avail || reply.size > qb->out_size) {
+        logf("[vk] query op=%u: reply of %u bytes does not fit (%u available, %u asked)", qb->op, reply.size, avail, qb->out_size);
         qb->bytes_written = 0;
         return st::BUFFER_OVERFLOW;
     }
     if (reply.size) std::memcpy(gp<void>(qb->out_ptr), recv_buf.data() + sizeof(ControlReply), reply.size);
     qb->bytes_written = reply.size;
+    return st::SUCCESS;
+}
+
+NTSTATUS vk_present(Escape& e) {
+    if (!e.p) return st::INVALID_PARAMETER;
+    const auto* pw = gp<PresentWindow>(e.p);
+    if (!pw->hwnd || !pw->pixels || !pw->width || !pw->height || pw->pitch < pw->width * 4u)
+        return st::INVALID_PARAMETER;
+    const bool rgba = (pw->format == 37u || pw->format == 43u);  // VK_FORMAT_R8G8B8A8_UNORM / _SRGB
+    UserGuard lock;
+    Window* w = window(pw->hwnd);
+    if (!w) return st::INVALID_PARAMETER;
+    const Rect to{0, 0, w->client().width(), w->client().height()};
+    const Rect from{0, 0, static_cast<i32>(pw->width), static_cast<i32>(pw->height)};
+    if (to.empty() || from.empty()) return st::SUCCESS;
+    auto b = std::make_shared<Bitmap>();
+    b->width = static_cast<i32>(pw->width);
+    b->height = static_cast<i32>(pw->height);
+    b->dib_bits = pw->pixels;
+    b->dib_stride = static_cast<i32>(pw->pitch);
+    u64 h = window_dc(w, false);
+    if (auto d = dc_get(h)) put_frame(*d, to, *b, from, rgba);
+    release_dc(h);
     return st::SUCCESS;
 }
 
@@ -223,6 +285,15 @@ void vulkan_shutdown() {
 }
 
 NTSTATUS vulkan_escape(Escape& e) {
+    if (e.op == Escape::Trace) {  // a line from the Windows ICD, for the log
+        const u32 n = e.a < 240 ? e.a : 240;
+        if (e.p && n && AddressSpace::get().readable(e.p, n)) {
+            std::string s(gp<const char>(e.p), n);
+            for (char& ch : s) if (ch == '\n' || ch == '\r' || ch == '\0') ch = ' ';
+            logf("[vk-icd] %s", s.c_str());
+        }
+        return st::SUCCESS;
+    }
     if (e.op == Escape::Connect) return vk_connect(e);
     if (e.op == Escape::Disconnect) {
         vulkan_shutdown();
@@ -239,6 +310,7 @@ NTSTATUS vulkan_escape(Escape& e) {
     switch (e.op) {
     case Escape::MapMemoryFd: return vk_map_memory_fd(e);
     case Escape::Query: return vk_query(e);
+    case Escape::Present: return vk_present(e);
     case Escape::Wake:
         syscall(SYS_futex, &header->sleeping, FUTEX_WAKE, 1, nullptr, nullptr, 0);
         return st::SUCCESS;

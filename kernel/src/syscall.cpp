@@ -15,9 +15,12 @@
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
+#include <exception>
+#include <utility>
 #include <string>
 #include <unordered_map>
 #include <deque>
+#include <mutex>
 #include <vector>
 
 #include "boot.hpp"
@@ -25,6 +28,8 @@
 #include "log.hpp"
 
 namespace pn {
+
+extern std::atomic<u32> g_faults[3];  // trap.cpp
 
 namespace {
 struct Slot {
@@ -43,23 +48,22 @@ std::deque<std::string> g_names;  // owns the names of unimplemented services (n
 
 SyscallRegistration::SyscallRegistration(const char* name, Handler h) { registry()[name] = h; }
 
-void bind_syscalls(u64 base, const char* image_name) {
-    if (g_ec) {  // the numbers are the ones of the ARM64 view
-        g_ec = false;
+static void bind_names(u64 base, const char* image_name) {
+    if (ec_view()) {  // the numbers are the ones of the ARM64 view; only for this thread, as others may start meanwhile
+        t_arm64_view = true;
         NTSTATUS s;
         const std::string n = image_name;
         auto sec = open_image_section(u"\\??\\C:\\Windows\\System32\\" + std::u16string(n.begin(), n.end()), s);
         u64 at = 0;
-        if (sec && nt_success(map_image(sec, at))) bind_syscalls(at, image_name);
-        g_ec = true;
+        if (sec && nt_success(map_image(sec, at))) bind_names(at, image_name);
+        t_arm64_view = false;
         return;
     }
     int bound = 0, total = 0;
     pe_exports(base, [&](const char* name, u64 va) {
         if (name[0] != 'N' || name[1] != 't') return;
-        u32 insn = *gp<u32>(va);
-        if ((insn & 0xFFE0001F) != 0xD4000001) return;  // svc #imm16
-        u32 ssn = (insn >> 5) & 0xFFFF;
+        u32 ssn = 0;
+        if (!service_stub(va, ssn)) return;
         ++total;
         auto it = registry().find(name);
         Slot& s = g_table[ssn];
@@ -73,6 +77,22 @@ void bind_syscalls(u64 base, const char* image_name) {
         }
     });
     PN_INFO("[syscall] %s: %d services, %d implemented", image_name, total, bound);
+}
+
+// Once for each of the two DLLs: the numbers are the same wherever it is mapped again, and by then other threads may run.
+void bind_syscalls(u64 base, const char* image_name) {
+    static std::mutex mu;
+    static std::vector<std::string> done;
+    std::lock_guard lk(mu);
+    if (std::find(done.begin(), done.end(), image_name) != done.end()) return;
+    done.push_back(image_name);
+    bind_names(base, image_name);
+}
+
+u32 syscall_number(std::string_view name) {
+    for (u32 n = 0; n < 0x10000; ++n)
+        if (g_table[n].name && name == g_table[n].name) return n;
+    fatal("ntdll.dll has no %s", std::string(name).c_str());
 }
 
 const char* syscall_name(u32 ssn) { return ssn < 0x10000 && g_table[ssn].name ? g_table[ssn].name : "?"; }
@@ -95,21 +115,6 @@ void log_recent_syscalls(u32 count) {
         logf("  %6u %s(%llx, %llx, %llx, %llx) -> %x", r.tid, syscall_name(r.ssn), (unsigned long long)r.a[0], (unsigned long long)r.a[1],
              (unsigned long long)r.a[2], (unsigned long long)r.a[3], r.result);
     }
-}
-
-// Who issued a system call: the return addresses along the guest's frame pointers, PAC bits stripped.
-static std::string callers(Call& c) {
-    u64 mask = AddressSpace::get().limit() - 1;
-    u64 fp = c.uc->uc_mcontext.regs[29];
-    char b[24];
-    std::snprintf(b, sizeof(b), " %llx", (unsigned long long)(c.uc->uc_mcontext.regs[30] & mask));
-    std::string bt = b;
-    for (int k = 0; k < 16 && fp && AddressSpace::get().readable(fp, 16); ++k) {
-        std::snprintf(b, sizeof(b), " %llx", (unsigned long long)(*gp<u64>(fp + 8) & mask));
-        bt += b;
-        fp = *gp<u64>(fp);
-    }
-    return bt;
 }
 
 // POCKETNT_COUNT=10 logs every that many seconds which services this process called most, and for how long.
@@ -140,11 +145,33 @@ static void count_call(u32 ssn, u64 ns) {
         std::snprintf(b, sizeof(b), " %s %.0f/s %.1f us,", syscall_name(u32(top[i][2])), top[i][0] / s, top[i][1] / 1e3 / top[i][0]);
         line += b;
     }
-    logf("[count] %.0f calls a second:%s", calls / s, line.c_str());
+    logf("[count] %.0f calls a second:%s faults: %.0f/s unaligned, %.0f/s memory, %.0f/s instructions", calls / s, line.c_str(),
+         g_faults[0].exchange(0) / s, g_faults[1].exchange(0) / s, g_faults[2].exchange(0) / s);
+}
+
+// The entry and return can be separated by other threads or nested callbacks.
+// Keep arguments out of this stream. A return value is not always an NTSTATUS.
+enum class NtTrace { Off, Errors, All };
+
+static NtTrace nt_trace_mode() {
+    const char* mode = std::getenv("POCKETNT_NTTRACE");
+    if (mode && !std::strcmp(mode, "all")) return NtTrace::All;
+    if (mode && !std::strcmp(mode, "errors")) return NtTrace::Errors;
+    return NtTrace::Off;
 }
 
 void dispatch_syscall(u32 ssn, Call& c) {
     const Slot& s = g_table[ssn & 0xFFFF];
+    static const NtTrace mode = nt_trace_mode();
+    const bool trace = mode != NtTrace::Off && !(ssn & 0x1000) && log_details();
+    static std::atomic<u64> sequence{0};
+    unsigned long long id = 0, tid = 0;
+    if (trace) {
+        id = sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+        tid = c.th ? c.th->tid : 0;
+        if (mode == NtTrace::All)
+            logf("[nt1] %d %llu %llu %04x %s enter", getpid(), tid, id, ssn, syscall_name(ssn));
+    }
     u64 r;
     // A thread becomes a GUI thread on its first win32k call.
     // One lock guards win32k's state, for the length of a service (graphics kernel calls apart).
@@ -158,12 +185,14 @@ void dispatch_syscall(u32 ssn, Call& c) {
     if (user) {
         if (c.th && !c.th->win32) win32k::thread_attach(c);
         win32k::user_lock_for(ssn);
+        // What a service draws on a window comes after a frame that was presented to it before and that the GPU still draws.
+        if (win32k::frame_coming(c, s.name)) win32k::user_unlock(), win32k::frames_shown(), win32k::user_lock_for(ssn);
     }
     if (s.fn) {
         if (g_verbose >= 2) {
             logf("[%llu] %s(%llx, %llx, %llx, %llx, %llx, %llx)", static_cast<unsigned long long>(c.th ? c.th->tid : 0),
-                 s.name, (unsigned long long)c.x(0), (unsigned long long)c.x(1), (unsigned long long)c.x(2),
-                 (unsigned long long)c.x(3), (unsigned long long)c.x(4), (unsigned long long)c.x(5));
+                 s.name, (unsigned long long)c.arg(0), (unsigned long long)c.arg(1), (unsigned long long)c.arg(2),
+                 (unsigned long long)c.arg(3), (unsigned long long)c.arg(4), (unsigned long long)c.arg(5));
             // POCKETNT_STACK=NtSomething logs who calls that service.
             static const char* stack = std::getenv("POCKETNT_STACK");
             if (stack && std::strcmp(stack, s.name) == 0) dump_state(c.uc, 0);
@@ -171,7 +200,7 @@ void dispatch_syscall(u32 ssn, Call& c) {
         Recent* recent = nullptr;
         if (g_verbose >= 1) {
             recent = &g_recent[g_recent_at.fetch_add(1) % kRecent];
-            *recent = {ssn, static_cast<u32>(c.th ? c.th->tid : 0), 0x103, {c.x(0), c.x(1), c.x(2), c.x(3)}};
+            *recent = {ssn, static_cast<u32>(c.th ? c.th->tid : 0), 0x103, {c.arg(0), c.arg(1), c.arg(2), c.arg(3)}};
         }
         // POCKETNT_SLOW=300 logs the services that take that many milliseconds, and who called them.
         static const u64 slow = std::getenv("POCKETNT_SLOW") ? std::strtoull(std::getenv("POCKETNT_SLOW"), nullptr, 10) : 0;
@@ -179,27 +208,37 @@ void dispatch_syscall(u32 ssn, Call& c) {
         u64 args[4]{};
         std::chrono::steady_clock::time_point began;
         if (slow || count) {
-            for (int i = 0; i < 4; ++i) args[i] = c.x(i);
+            for (int i = 0; i < 4; ++i) args[i] = c.arg(i);
             began = std::chrono::steady_clock::now();
         }
-        r = s.fn(c);
+        const u32 bad_before = c.th ? std::exchange(c.th->bad_pointer, 0) : 0;  // of the service that called back to here
+        try {
+            r = s.fn(c);
+        } catch (const std::exception& e) {  // a length that cannot be
+            PN_INFO("[syscall] %s: %s", s.name, e.what());
+            r = (ssn & 0x1000) ? 0 : st::ACCESS_VIOLATION;
+        }
+        if (c.th && std::exchange(c.th->bad_pointer, bad_before) && !c.replaced) {
+            PN_INFO("[syscall] %s: access violation", s.name);
+            r = (ssn & 0x1000) ? 0 : st::ACCESS_VIOLATION;
+        }
         if (count) count_call(ssn, (std::chrono::steady_clock::now() - began).count());
         if (slow) {
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
             if (u64(ms) >= slow)
                 logf("[slow] %llu: %s(%llx, %llx, %llx, %llx) took %lld ms -> %x from%s", (unsigned long long)(c.th ? c.th->tid : 0), s.name, (unsigned long long)args[0],
-                     (unsigned long long)args[1], (unsigned long long)args[2], (unsigned long long)args[3], static_cast<long long>(ms), static_cast<u32>(r), callers(c).c_str());
+                     (unsigned long long)args[1], (unsigned long long)args[2], (unsigned long long)args[3], static_cast<long long>(ms), static_cast<u32>(r), cpu_callers(c.uc, 16).c_str());
         }
         if (user && win32k::watched_pixel_changed()) {
-            logf("[watch] %s(%llx, %llx, %llx, %llx, %llx) by %llu", s.name, (unsigned long long)c.x(0), (unsigned long long)c.x(1),
-                 (unsigned long long)c.x(2), (unsigned long long)c.x(3), (unsigned long long)c.x(4), (unsigned long long)c.th->tid);
+            logf("[watch] %s(%llx, %llx, %llx, %llx, %llx) by %llu", s.name, (unsigned long long)c.arg(0), (unsigned long long)c.arg(1),
+                 (unsigned long long)c.arg(2), (unsigned long long)c.arg(3), (unsigned long long)c.arg(4), (unsigned long long)c.th->tid);
             dump_state(c.uc, 0);
         }
         if (recent) recent->result = static_cast<u32>(r);
         if (static_cast<NTSTATUS>(r) == st::ACCESS_DENIED && !(ssn & 0x1000)) PN_INFO("[syscall] %s: access denied", s.name);
         if (g_verbose >= 2 && !c.replaced) logf("    -> %08llx", (unsigned long long)r);
         if (g_verbose >= 3 && !(ssn & 0x1000) && !nt_success(static_cast<NTSTATUS>(r))) {
-            logf("    from%s", callers(c).c_str());
+            logf("    from%s", cpu_callers(c.uc, 16).c_str());
         }
     } else {
         // A program may ask many times a second: a few lines of each say it all.
@@ -207,14 +246,22 @@ void dispatch_syscall(u32 ssn, Call& c) {
         if (g_verbose >= 2 || said[ssn & 0x1FFF].load(std::memory_order_relaxed) < 3) {
             said[ssn & 0x1FFF].fetch_add(1, std::memory_order_relaxed);
             PN_INFO("[syscall] %s (0x%x) is not implemented (%llx, %llx, %llx, %llx)", s.name ? s.name : "unknown service",
-                    ssn, (unsigned long long)c.x(0), (unsigned long long)c.x(1), (unsigned long long)c.x(2),
-                    (unsigned long long)c.x(3));
+                    ssn, (unsigned long long)c.arg(0), (unsigned long long)c.arg(1), (unsigned long long)c.arg(2),
+                    (unsigned long long)c.arg(3));
         }
-        // win32k services return BOOLs, handles and counts: 0 is their failure.
-        r = (ssn & 0x1000) ? 0 : st::NOT_IMPLEMENTED;
+        // win32k services return BOOLs, handles and counts: 0 is their failure. Those of the graphics kernel return a status, where 0 is
+        // success: dxgi.dll went on with a copy of the screen it had not got, and browsers ended when they were to share it (#682).
+        r = !(ssn & 0x1000) ? st::NOT_IMPLEMENTED : user ? 0 : st::NOT_SUPPORTED;
     }
     if (user) win32k::user_unlock();
-    if (!c.replaced) c.x(0) = r;
+    if (trace && (mode == NtTrace::All || (!c.replaced && (!s.fn || (u32(r) >> 30) == 3)))) {
+        if (c.replaced)
+            logf("[nt1] %d %llu %llu %04x %s replaced", getpid(), tid, id, ssn, syscall_name(ssn));
+        else
+            logf("[nt1] %d %llu %llu %04x %s %s %08x", getpid(), tid, id, ssn, syscall_name(ssn),
+                 s.fn ? "return" : "missing", u32(r));
+    }
+    if (!c.replaced) c.result() = r;
 }
 
 }  // namespace pn

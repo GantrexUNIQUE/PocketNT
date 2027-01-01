@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "name": "Turnip Amaral 27.0.0-devel v5.9.19.1",
+  "description": "Turnip Amaral 27.0.0-devel v5.9.19.1 · Vulkan 1.4.368",
+  "author": "Mesa/Freedreno; Amaral Adreno Tools",
+  "packageVersion": "5.9.19.1",
+  "vendor": "Mesa",
+  "driverVersion": "Vulkan 1.4.368",
+  "minApi": 29,
+  "libraryName": "libvulkan_freedreno.so"
+}

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <array>
 #include <string>
 
 namespace pn {
@@ -60,6 +61,7 @@ constexpr NTSTATUS INVALID_SYSTEM_SERVICE = 0xC000001C;
 constexpr NTSTATUS ILLEGAL_INSTRUCTION = 0xC000001D;
 constexpr NTSTATUS INVALID_VIEW_SIZE = 0xC000001F;
 constexpr NTSTATUS SECTION_NOT_EXTENDED = 0xC0000087;
+constexpr NTSTATUS SECTION_TOO_BIG = 0xC0000040;
 constexpr NTSTATUS ALREADY_COMMITTED = 0xC0000021;
 constexpr NTSTATUS NOT_COMMITTED = 0xC000002D;
 constexpr NTSTATUS FREE_VM_NOT_AT_BASE = 0xC000009F;
@@ -91,6 +93,7 @@ constexpr NTSTATUS MEMORY_NOT_ALLOCATED = 0xC00000A0;
 constexpr NTSTATUS PIPE_DISCONNECTED = 0xC00000B0;
 constexpr NTSTATUS FILE_IS_A_DIRECTORY = 0xC00000BA;
 constexpr NTSTATUS NOT_SUPPORTED = 0xC00000BB;
+constexpr NTSTATUS NOT_SAME_DEVICE = 0xC00000D4;
 constexpr NTSTATUS INVALID_PARAMETER_1 = 0xC00000EF;
 constexpr NTSTATUS STACK_OVERFLOW = 0xC00000FD;
 constexpr NTSTATUS DIRECTORY_NOT_EMPTY = 0xC0000101;
@@ -155,6 +158,36 @@ struct ClientId {
     u64 UniqueThread;
 };
 
+#ifdef __x86_64__
+// x64 CONTEXT (winnt.h). `FltSave` has the layout that FXSAVE writes, which is also how Linux has it in a signal's context.
+constexpr u32 CONTEXT_AMD64 = 0x00100000;
+constexpr u32 CONTEXT_CONTROL = CONTEXT_AMD64 | 0x1;
+constexpr u32 CONTEXT_INTEGER = CONTEXT_AMD64 | 0x2;
+constexpr u32 CONTEXT_SEGMENTS = CONTEXT_AMD64 | 0x4;
+constexpr u32 CONTEXT_FLOATING_POINT = CONTEXT_AMD64 | 0x8;
+constexpr u32 CONTEXT_DEBUG_REGISTERS = CONTEXT_AMD64 | 0x10;
+constexpr u32 CONTEXT_XSTATE = CONTEXT_AMD64 | 0x40;
+constexpr u32 CONTEXT_FULL = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
+
+struct alignas(16) Context {
+    u64 PHome[6];
+    u32 ContextFlags;
+    u32 MxCsr;
+    u16 SegCs, SegDs, SegEs, SegFs, SegGs, SegSs;
+    u32 EFlags;
+    u64 Dr[6];  // Dr0 to Dr3, Dr6, Dr7
+    u64 Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11, R12, R13, R14, R15;
+    u64 Rip;
+    u8 FltSave[512];
+    u8 VectorRegister[26 * 16];
+    u64 VectorControl, DebugControl, LastBranchToRip, LastBranchFromRip, LastExceptionToRip, LastExceptionFromRip;
+};
+static_assert(offsetof(Context, ContextFlags) == 0x30);
+static_assert(offsetof(Context, Rax) == 0x78);
+static_assert(offsetof(Context, Rip) == 0xF8);
+static_assert(offsetof(Context, FltSave) == 0x100);
+static_assert(sizeof(Context) == 0x4D0);
+#else
 // ARM64 CONTEXT (winnt.h).
 constexpr u32 CONTEXT_ARM64 = 0x00400000;
 constexpr u32 CONTEXT_CONTROL = CONTEXT_ARM64 | 0x1;
@@ -183,6 +216,7 @@ static_assert(offsetof(Context, Sp) == 0x100);
 static_assert(offsetof(Context, V) == 0x110);
 static_assert(offsetof(Context, Fpcr) == 0x310);
 static_assert(sizeof(Context) == 0x390);
+#endif
 
 constexpr u32 EXCEPTION_MAXIMUM_PARAMETERS = 15;
 struct ExceptionRecord {
@@ -204,7 +238,7 @@ constexpr u32 PAGE_NOACCESS = 0x01, PAGE_READONLY = 0x02, PAGE_READWRITE = 0x04,
               PAGE_WRITECOMBINE = 0x400;
 constexpr u32 MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_DECOMMIT = 0x4000, MEM_RELEASE = 0x8000,
               MEM_FREE = 0x10000, MEM_PRIVATE = 0x20000, MEM_MAPPED = 0x40000, MEM_RESET = 0x80000,
-              MEM_TOP_DOWN = 0x100000, MEM_IMAGE = 0x1000000;
+              MEM_TOP_DOWN = 0x100000, MEM_IMAGE = 0x1000000, MEM_RESET_UNDO = 0x1000000;
 // Placeholders: the first two are kinds of allocation, the others of freeing.
 constexpr u32 MEM_RESERVE_PLACEHOLDER = 0x40000, MEM_REPLACE_PLACEHOLDER = 0x4000, MEM_COALESCE_PLACEHOLDERS = 1,
               MEM_PRESERVE_PLACEHOLDER = 2;
@@ -225,6 +259,16 @@ inline T* gp(u64 addr) { return reinterpret_cast<T*>(addr); }
 std::u16string read_ustr(u64 unicode_string_ptr);
 std::string narrow(const std::u16string& s);
 std::u16string widen(const std::string& s);
-std::u16string upcase(std::u16string s);
+std::u16string upcase(std::u16string s);  // a to z only, as Windows compares atoms and window classes
+// Names of files, pipes and in the registry are compared by Windows' own table of capital letters, l_intl.nls.
+bool read_case_table(const std::string& file);
+char16_t fold_beyond_ascii(char16_t c);
+inline char16_t fold(char16_t c) {
+    if (c < 0x80) return c >= u'a' && c <= u'z' ? static_cast<char16_t>(c - 32) : c;
+    return fold_beyond_ascii(c);
+}
+std::u16string fold(std::u16string s);
+using Guid = std::array<u32, 4>;  // as in memory
+bool parse_guid(const std::string& text, Guid& g);  // {xxxxxxxx-xxxx-...}
 
 }  // namespace pn

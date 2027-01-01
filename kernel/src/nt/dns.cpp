@@ -1,5 +1,6 @@
 // A name server for the programs in here. Android keeps its name servers to itself and answers
 // through its resolver, so the questions Windows' resolver sends are answered with getaddrinfo.
+// On another Linux they go to its name servers (linux.cpp).
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -10,6 +11,7 @@
 
 #include <cstring>
 
+#include "../linux.hpp"
 #include "../log.hpp"
 #include "nsi.hpp"
 
@@ -92,7 +94,8 @@ void* answer(void* arg) {
         u32 type = static_cast<u8>(p[at + 1]) << 8 | static_cast<u8>(p[at + 2]);
         size_t end = at + 5;
         std::string whole;
-        if (ask_android(p, whole)) {
+        if (on_linux()) whole = linux_ask_dns(p);
+        if (!whole.empty() || ask_android(p, whole)) {
             PN_INFO("[net] name %s type %u: %zu bytes, code %u", name.c_str(), type, whole.size(), static_cast<u8>(whole[3]) & 15);
             sendto(q->sock, whole.data(), whole.size(), 0, reinterpret_cast<sockaddr*>(&q->from), sizeof q->from);
             delete q;
@@ -187,10 +190,21 @@ u16 name_server_port() {
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         socklen_t len = sizeof a;
-        if (s < 0 || ::bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) return u16{53};
-        getsockname(s, reinterpret_cast<sockaddr*>(&a), &len);
+        if (s < 0) return u16{53};
+        if (::bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+            ::close(s);
+            return u16{53};
+        }
+        if (getsockname(s, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+            ::close(s);
+            return u16{53};
+        }
         pthread_t t;
-        if (pthread_create(&t, nullptr, serve, reinterpret_cast<void*>(static_cast<intptr_t>(s))) == 0) pthread_detach(t);
+        if (pthread_create(&t, nullptr, serve, reinterpret_cast<void*>(static_cast<intptr_t>(s))) != 0) {
+            ::close(s);
+            return u16{53};
+        }
+        pthread_detach(t);
         return ntohs(a.sin_port);
     }();
     return port;

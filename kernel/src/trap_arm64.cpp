@@ -242,6 +242,28 @@ void dump_state(ucontext_t* uc, u64 addr) {
         fp = *gp<u64>(fp);
     }
     logf("  backtrace: lr=%llx%s", (unsigned long long)(m.regs[30] & mask), bt.c_str());
+    if (!g_wow) {
+        // Optimised code often keeps no frame pointer, and then the chain above stops at the first call. Return
+        // addresses are still on the stack, and the ones that point into a loaded file say who was where: a crash
+        // inside msvcrt is only worth reading with the caller beside it.
+        std::string calls;
+        for (u64 i = 0, n = 0; i < 0x2000 && n < 20; i += 8) {
+            if (!(i & 0x3FF) && !AddressSpace::get().readable(m.sp + i, 0x400)) break;
+            const u64 v = *gp<u64>(m.sp + i) & mask;
+            MemInfo at;
+            if (v < 0x10000 || !AddressSpace::get().query(v, at) || !(at.Protect & 0xF0)) continue;
+            std::string file;
+            if (auto sec = AddressSpace::get().section_at(v)) {
+                const size_t slash = sec->host_path.find_last_of("\\/");
+                file = slash == std::string::npos ? sec->host_path : sec->host_path.substr(slash + 1);
+            }
+            char one[160];
+            std::snprintf(one, sizeof one, " %llx+%llx%s%s", (unsigned long long)at.AllocationBase,
+                          (unsigned long long)(v - at.AllocationBase), file.empty() ? "" : " ", file.c_str());
+            calls += one, ++n;
+        }
+        logf("  calls:%s", calls.c_str());
+    }
     for (int r = 0; r < 31; r += 4)
         logf("  x%-2d %016llx %016llx %016llx %016llx", r, (unsigned long long)m.regs[r],
              (unsigned long long)m.regs[r + 1], (unsigned long long)(r + 2 < 31 ? m.regs[r + 2] : 0),

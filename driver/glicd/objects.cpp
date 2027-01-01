@@ -28,7 +28,9 @@ namespace {
 std::shared_ptr<Buffer>* place(Context& c, GLenum target) { return target == GL_ELEMENT_ARRAY_BUFFER ? &c.array->elements : &c.bound[target]; }
 Buffer* bound(Context& c, GLenum target) {
     Buffer* b = place(c, target)->get();
-    if (!b) c.fail(GL_INVALID_OPERATION);
+    // A program that gets nothing here goes on with its own idea of the buffer, so it is worth a line: a program that
+    // dies later says nothing about what it asked for.
+    if (!b) say("[pntgl] nothing is bound to %04x", target), c.fail(GL_INVALID_OPERATION);
     return b;
 }
 
@@ -111,8 +113,10 @@ void* APIENTRY MapBufferRange(GLenum target, GLintptr at, GLsizeiptr size, GLbit
     NEED(c) nullptr;
     Buffer* b = bound(*c, target);
     if (!b) return nullptr;
-    if (b->mapped) return c->fail(GL_INVALID_OPERATION), nullptr;
-    if (at < 0 || size <= 0 || size_t(at + size) > b->data.size()) return c->fail(GL_INVALID_VALUE), nullptr;
+    if (b->mapped) return say("[pntgl] the buffer of %d bytes is already mapped", int(b->data.size())), c->fail(GL_INVALID_OPERATION), nullptr;
+    if (at < 0 || size <= 0 || size_t(at + size) > b->data.size())
+        return say("[pntgl] a map of %lld at %lld does not fit the buffer of %d bytes", (long long)size, (long long)at, int(b->data.size())),
+               c->fail(GL_INVALID_VALUE), nullptr;
     b->mapped = how, b->map_at = at, b->map_size = size;
     return b->data.data() + at;
 }

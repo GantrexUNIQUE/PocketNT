@@ -1610,6 +1610,9 @@ NTSYS(NtFsControlFile) {
     }
     if (!f->host_path.empty()) {
         switch (c.arg32(5)) {
+        case 0x90028:  // FSCTL_IS_VOLUME_MOUNTED: no answer but yes, and programs ask it for every file they open
+            complete_io(c, c.arg(1), c.arg(4), st::SUCCESS, 0);
+            return st::SUCCESS;
         case 0x900EB: return file_usn(c, f);  // FSCTL_READ_FILE_USN_DATA
         case 0x9003C:  // FSCTL_GET_COMPRESSION: COMPRESSION_FORMAT_NONE
             if (c.arg32(9) < 2) return st::INFO_LENGTH_MISMATCH;

@@ -23,6 +23,10 @@ constexpr int kDirectFd = 5;  // direct present: kernel <-> Vulkan daemon
 constexpr u32 kRingSize = 16u << 20;  // power of two; follows the header page
 constexpr u32 kMaxCommandBytes = 4u << 20;
 constexpr u32 kMaxQueryBytes = 64u << 10;
+// A SPIR-V module is sent in pieces of kShaderPieceBytes, which fit one query; this is how big the whole
+// module may be. A Forward+ renderer's scene shader is a few hundred kilobytes of it.
+constexpr u32 kMaxShaderBytes = 8u << 20;
+constexpr u32 kShaderPieceBytes = 32u << 10;
 constexpr u64 kMaxMemoryMapBytes = 4ull << 30;
 constexpr u32 kEscapeMagic = 0x4B564E50;  // "PNVK"
 
@@ -381,12 +385,17 @@ struct TriangleTestPayload {
 static_assert(sizeof(TriangleTestPayload) == 16);
 
 // Synchronous query request/reply payloads for Vulkan resource lifecycle calls.
+// One piece of a SPIR-V module, with `size` bytes of it right after this struct. The daemon keeps the
+// pieces of an upload until the one with `last` set completes it, and then makes the module.
 struct CreateShaderModuleReq {
     u64 device;
-    u32 code_size;  // byte size of SPIR-V payload immediately following this struct
-    u32 reserved;
+    u64 upload;  // the sender's name for this module, the same in every piece
+    u32 offset;  // where these bytes belong in the module
+    u32 size;    // how many bytes follow this struct
+    u32 total;   // the size of the whole module
+    u32 last;    // 1 in the piece that completes it
 };
-static_assert(sizeof(CreateShaderModuleReq) == 16);
+static_assert(sizeof(CreateShaderModuleReq) == 32);
 
 struct CreateBufferReq {
     u64 device;

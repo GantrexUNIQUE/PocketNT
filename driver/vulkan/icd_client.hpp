@@ -189,6 +189,7 @@ private:
     EscapeFn escape_;
     Header* header_ = nullptr;
     RingView ring_{};
+    u64 next_upload_ = 1;  // names this client's shader uploads
 };
 
 }  // namespace pntvk

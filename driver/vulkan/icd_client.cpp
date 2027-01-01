@@ -155,14 +155,26 @@ bool IcdClient::run_triangle_test(u64 physical_device, TriangleTestPayload& out_
 bool IcdClient::create_shader_module(u64 device, const void* code, u32 code_size, u64& out_handle) {
     out_handle = 0;
     if (!device || !code || code_size < 20 || (code_size & 3u) != 0) return false;
-    if (sizeof(CreateShaderModuleReq) + code_size > kMaxQueryBytes) return false;
-    std::vector<u8> buf(sizeof(CreateShaderModuleReq) + code_size);
-    CreateShaderModuleReq req{device, code_size, 0};
-    std::memcpy(buf.data(), &req, sizeof(req));
-    std::memcpy(buf.data() + sizeof(req), code, code_size);
-    u32 written = 0;
-    return query(Op::CreateShaderModule, buf.data(), static_cast<u32>(buf.size()), &out_handle, sizeof(out_handle), &written) &&
-           written == sizeof(out_handle) && out_handle != 0;
+    if (code_size > kMaxShaderBytes) return false;
+    const u64 upload = next_upload_++;
+    const auto* bytes = static_cast<const u8*>(code);
+    for (u32 offset = 0; offset < code_size; offset += kShaderPieceBytes) {
+        const u32 piece = code_size - offset < kShaderPieceBytes ? code_size - offset : kShaderPieceBytes;
+        CreateShaderModuleReq req{device, upload, offset, piece, code_size, offset + piece >= code_size ? 1u : 0u};
+        std::vector<u8> buf(sizeof(req) + piece);
+        std::memcpy(buf.data(), &req, sizeof(req));
+        std::memcpy(buf.data() + sizeof(req), bytes + offset, piece);
+        u64 handle = 0;
+        u32 written = 0;
+        if (!query(Op::CreateShaderModule, buf.data(), static_cast<u32>(buf.size()), &handle, sizeof(handle), &written) ||
+            written != sizeof(handle))
+            return false;
+        if (req.last) {
+            out_handle = handle;
+            return handle != 0;
+        }
+    }
+    return false;
 }
 
 bool IcdClient::destroy_shader_module(u64 device, u64 handle) {

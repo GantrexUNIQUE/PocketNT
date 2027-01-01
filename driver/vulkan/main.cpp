@@ -206,6 +206,7 @@ struct SwapchainState {
     u32 present_mem_size = 0;
     bool present_pending = false;
     bool direct = false;       // images are Android buffers shown straight on the app's view
+    u32 present_mode = 2;      // what the program asked for; a frame is shown when the GPU is done with it
     u64 hwnd = 0;
     std::vector<void*> ahbs;   // the AHardwareBuffer of each image (direct present)
 };
@@ -381,6 +382,13 @@ struct VulkanDaemon final : ControlHandler, Backend {
     HandleTable<DescriptorSetState> descriptor_sets;
     HandleTable<BufferViewState> buffer_views;
     HandleTable<QueryPoolState> query_pools;
+    // SPIR-V modules arrive in pieces; this is what has come so far of each.
+    struct ShaderUpload {
+        u64 device = 0;
+        std::vector<u8> bytes;
+        u32 filled = 0;
+    };
+    std::unordered_map<u64, ShaderUpload> shader_uploads;
     std::unordered_map<u32, std::shared_ptr<SwapchainState>> present_maps;
     std::unordered_map<u32, std::shared_ptr<MemoryState>> exported_maps;
     u32 next_mem_id = 1;
@@ -1429,6 +1437,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
                     if (m->mapped_ptr && m->memory != VK_NULL_HANDLE) vkUnmapMemory(m->device, m->memory);
                     vkFreeMemory(m->device, m->memory, nullptr);
                 }
+                for (auto it = shader_uploads.begin(); it != shader_uploads.end();) {
+                    it = it->second.device == dh ? shader_uploads.erase(it) : std::next(it);
+                }
                 vkDestroyDevice(st->device, nullptr);
             }
             return 0;
@@ -1459,25 +1470,50 @@ struct VulkanDaemon final : ControlHandler, Backend {
             CreateShaderModuleReq req{};
             std::memcpy(&req, in, sizeof(req));
             auto dev = devices.get(req.device);
-            if (!dev || req.code_size < 20 || (req.code_size & 3u) != 0) return -1;
-            if (sizeof(req) + req.code_size > in_size) return -1;
-            u32 magic = 0;
-            std::memcpy(&magic, in + sizeof(req), sizeof(magic));
-            if (magic != 0x07230203u) return -1;
-            VkShaderModuleCreateInfo smci{};
-            smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-            smci.codeSize = req.code_size;
-            smci.pCode = reinterpret_cast<const uint32_t*>(in + sizeof(req));
-            VkShaderModule mod = VK_NULL_HANDLE;
-            if (vkCreateShaderModule(dev->device, &smci, nullptr, &mod) != VK_SUCCESS || mod == VK_NULL_HANDLE) return -1;
-            auto st = std::make_shared<ShaderModuleState>();
-            st->owner_device = req.device;
-            st->device = dev->device;
-            st->module = mod;
-            const u64 h = shaders.insert(std::move(st));
-            if (!h) {
-                vkDestroyShaderModule(dev->device, mod, nullptr);
+            if (!dev || !req.size || req.total < 20 || (req.total & 3u) != 0 || req.total > kMaxShaderBytes) return -1;
+            if (req.size > in_size - sizeof(req) || req.offset > req.total || req.size > req.total - req.offset) return -1;
+            auto it = shader_uploads.find(req.upload);
+            if (it == shader_uploads.end()) {
+                if (shader_uploads.size() >= 64) shader_uploads.clear();  // begun and never finished
+                it = shader_uploads.emplace(req.upload, ShaderUpload{}).first;
+                it->second.device = req.device;
+                it->second.bytes.resize(req.total);
+            }
+            ShaderUpload& up = it->second;
+            if (up.device != req.device || up.bytes.size() != req.total) {
+                shader_uploads.erase(it);
                 return -1;
+            }
+            std::memcpy(up.bytes.data() + req.offset, in + sizeof(req), req.size);
+            up.filled += req.size;
+            const bool whole = req.last && up.filled == req.total;
+            std::vector<u8> code;
+            if (req.last) {
+                code = std::move(up.bytes);
+                shader_uploads.erase(it);
+            }
+            u64 h = 0;
+            if (whole) {
+                u32 magic = 0;
+                std::memcpy(&magic, code.data(), sizeof(magic));
+                if (magic != 0x07230203u) return -1;
+                VkShaderModuleCreateInfo smci{};
+                smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                smci.codeSize = code.size();
+                smci.pCode = reinterpret_cast<const uint32_t*>(code.data());
+                VkShaderModule mod = VK_NULL_HANDLE;
+                if (vkCreateShaderModule(dev->device, &smci, nullptr, &mod) != VK_SUCCESS || mod == VK_NULL_HANDLE) return -1;
+                auto st = std::make_shared<ShaderModuleState>();
+                st->owner_device = req.device;
+                st->device = dev->device;
+                st->module = mod;
+                h = shaders.insert(std::move(st));
+                if (!h) {
+                    vkDestroyShaderModule(dev->device, mod, nullptr);
+                    return -1;
+                }
+            } else if (req.last) {
+                return -1;  // the pieces of this module do not add up
             }
             out.resize(sizeof(u64));
             std::memcpy(out.data(), &h, sizeof(u64));
@@ -2478,7 +2514,11 @@ struct VulkanDaemon final : ControlHandler, Backend {
             auto surf = surfaces.get(req.surface);
             if (!dev || !surf) return -1;
 
+            if (const char* given = std::getenv("POCKETNT_VK_PRESENT"))
+                std::fprintf(stderr, "[vulkan] a swapchain is asked for present mode %u, the app offers %s\n",
+                             req.present_mode, given);
             auto sw = std::make_shared<SwapchainState>();
+            sw->present_mode = req.present_mode;
             sw->owner_device = req.device;
             sw->surface = req.surface;
             sw->device = dev->device;
@@ -2841,7 +2881,11 @@ struct VulkanDaemon final : ControlHandler, Backend {
             const u64 map_bytes = (frame_bytes + 4095ull) & ~4095ull;
             if (!map_bytes || map_bytes > (256ull << 20)) return -1;
 
+            if (const char* given = std::getenv("POCKETNT_VK_PRESENT"))
+                std::fprintf(stderr, "[vulkan] a swapchain is asked for present mode %u, the app offers %s\n",
+                             req.present_mode, given);
             auto sw = std::make_shared<SwapchainState>();
+            sw->present_mode = req.present_mode;
             sw->owner_device = req.device;
             sw->surface = req.surface;
             sw->device = dev->device;

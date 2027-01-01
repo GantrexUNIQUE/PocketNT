@@ -37,8 +37,15 @@ mkdir -p "$OUT/res" "$OUT/classes" "$OUT/dex" "$OUT/apk/lib/arm64-v8a" "$OUT/apk
 
 ID="${POCKETNT_APP_ID:-com.pocketnt.app}"
 MANIFEST="${POCKETNT_MANIFEST:-$ROOT/app/AndroidManifest.xml}"
+RES="$ROOT/app/res"
+if [ "$ID" != "com.pocketnt.app" ]; then
+  # A build beside the usual one says so in its name.
+  cp -r "$ROOT/app/res" "$OUT/resrc"
+  sed -E "s/(<string name=\"app_name\"[^>]*>)[^<]*/\1PocketNT dev/" "$RES/values/strings.xml" > "$OUT/resrc/values/strings.xml"  # -i differs on a Mac
+  RES="$OUT/resrc"
+fi
 sed -E "s/com\.pocketnt\.app\.(files|documents)\"/$ID.\1\"/" "$MANIFEST" > "$OUT/AndroidManifest.xml"
-"$BT/aapt2" compile --dir "$ROOT/app/res" -o "$OUT/res/compiled.zip"
+"$BT/aapt2" compile --dir "$RES" -o "$OUT/res/compiled.zip"
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" \
   --manifest "$OUT/AndroidManifest.xml" --rename-manifest-package "$ID" --java "$OUT/gen" \
   $([[ -n "${POCKETNT_RELEASE:-}" ]] || echo --debug-mode) \
@@ -55,9 +62,11 @@ SRC=("$ROOT/app/src" "$OUT/gen")
 cp "$KERNEL" "$OUT/apk/lib/arm64-v8a/libpocketnt.so"
 cp "$ROOT/build/android/pntgpu" "$OUT/apk/lib/arm64-v8a/libpntgpu.so"
 cp "$ROOT/build/android/pntvk" "$OUT/apk/lib/arm64-v8a/libpntvk.so"
+[[ -f "$ROOT/build/android/libpntbuf.so" ]] && cp "$ROOT/build/android/libpntbuf.so" "$OUT/apk/lib/arm64-v8a/libpntbuf.so"
+cp "$ROOT/build/android/pntvideo" "$OUT/apk/lib/arm64-v8a/libpntvideo.so"
 cp "$ROOT/build/android/pntsound" "$OUT/apk/lib/arm64-v8a/libpntsound.so"
 cp "$ROOT/build/android/pntsetup" "$OUT/apk/lib/arm64-v8a/libpntsetup.so"
-for f in pntshell.exe pnt{d3d,audio,sxs,ui,gl,vk}{,64,32}.dll; do
+for f in pntshell.exe pnt{d3d,audio,sxs,ui,gl,vk,video}{,64,32}.dll; do
   [[ -f "$ROOT/build/guest/$f" ]] && cp "$ROOT/build/guest/$f" "$OUT/apk/assets/"
 done
 [[ -f "$ROOT/driver/vulkan/pntvk.json" ]] && cp "$ROOT/driver/vulkan/pntvk.json" "$OUT/apk/assets/"

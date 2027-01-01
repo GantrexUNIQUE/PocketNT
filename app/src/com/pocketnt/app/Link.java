@@ -52,8 +52,11 @@ final class Link {
         /** Whether a finger that moves drags what is at this place, or scrolls. */
         default void onTouchKind(boolean drags, int x, int y) { }
 
-        /** The pointer's shape, one of Windows' IDC_ numbers. */
+        /** The pointer's shape, one of Windows' IDC_ numbers; 1 is a program's own, which looks as onPointerPicture said. */
         default void onPointerShape(int shape) { }
+
+        /** What a program's own pointer looks like, the place in it that points, and how wide Windows' own ones are now. */
+        default void onPointerPicture(Bitmap picture, int x, int y, int unit) { }
 
         /** Where the pointer is now, in Windows pixels; buttons: 1 left, 2 right, 4 middle. */
         default void onCursor(int x, int y, int buttons) { }
@@ -140,12 +143,24 @@ final class Link {
     private volatile LocalSocket socket;
     private final Object connected = new Object();
 
+    private ByteBuffer raw;
     private IntBuffer shared;
+    private boolean rgba;
+    private int frameW, frameH;
     private volatile Bitmap frame;
-    private Bitmap next;  // the picture before that; the next change goes into it, so that it need not wait for a view that draws
-    private Rect last = new Rect();  // what changed between the two
+    private final Bitmap[] ring = new Bitmap[3];
+    private final Rect[] stale = {new Rect(), new Rect(), new Rect()};
+    private int ringAt;
     private int stride;
     private int[] row = new int[0];
+    private byte[] patchBytes = new byte[0];
+    private ByteBuffer patchBuf;
+    private Bitmap patch;
+    private volatile int ahbFd = -1;
+    private DirectFrame.Swapchain directSwap;
+    private volatile Bitmap directFrame;
+    private volatile Rect directRect;
+    private volatile int directLeft, directRight;  // what its edges fill beside a window that is maximized
 
     Link(String name, long window, int width, int height, Listener listener) {
         this.name = name;
@@ -209,6 +224,29 @@ final class Link {
         return frame;
     }
 
+    /** Draws that frame where it is on the desktop, of which one pixel is sx by sy large and begins at x, y. */
+    void drawDirect(Canvas canvas, float x, float y, float sx, float sy, Paint paint) {
+        Bitmap b = directFrame;
+        Rect r = directRect;
+        if (b == null || r == null || r.isEmpty()) return;
+        float left = x + r.left * sx, top = y + r.top * sy, right = x + r.right * sx, bottom = y + r.bottom * sy;
+        int w = b.getWidth(), h = b.getHeight();
+        if (directLeft > 0) canvas.drawBitmap(b, new Rect(0, 0, 1, h), new RectF(left - directLeft * sx, top, left, bottom), paint);
+        if (directRight > 0) canvas.drawBitmap(b, new Rect(w - 1, 0, w, h), new RectF(right, top, right + directRight * sx, bottom), paint);
+        canvas.drawBitmap(b, null, new RectF(left, top, right, bottom), paint);
+    }
+
+    private void closeDirect() {
+        directFrame = null;
+        directRect = null;
+        DirectFrame.Swapchain old = directSwap;
+        directSwap = null;
+        if (old != null) old.close();
+        int fd = ahbFd;
+        ahbFd = -1;
+        if (fd >= 0) DirectFrame.close(fd);
+    }
+
     void close() {
         open = false;
         LocalSocket s = socket;
@@ -231,7 +269,8 @@ final class Link {
             LocalSocket s = new LocalSocket(LocalSocket.SOCKET_STREAM);
             try {
                 s.connect(new LocalSocketAddress(name, LocalSocketAddress.Namespace.ABSTRACT));
-                s.getOutputStream().write((hello() + "\ng\n").getBytes(StandardCharsets.UTF_8));
+                s.getOutputStream().write(("F 1\n" + hello() + "\ng\n").getBytes(StandardCharsets.UTF_8));
+                if (DirectFrame.available()) ahbFd = DirectFrame.connect(name, window);
                 synchronized (connected) {
                     socket = s;
                     connected.notifyAll();
@@ -240,6 +279,7 @@ final class Link {
             } catch (IOException | RuntimeException e) {
                 if (socket != null) Log.i(Kernel.TAG, "link: " + e);
             }
+            closeDirect();
             boolean lost = socket != null && open && !ended;
             socket = null;
             if (lost) listener.onLost();
@@ -285,22 +325,29 @@ final class Link {
 
     private void map(String line, FileDescriptor fd) throws IOException {
         if (fd == null) throw new IOException("no frame descriptor");
-        int[] v = numbers(line);  // width, height, bytes a row, where the pixels start
+        int[] v = numbers(line);  // width, height, bytes a row, where the pixels start[, 1 if RGBA]
         try (FileInputStream f = new FileInputStream(fd)) {
             Buffer all = f.getChannel().map(FileChannel.MapMode.READ_ONLY, 0, v[3] + (long) v[2] * v[1]);
             all.position(v[3]);
-            shared = ((ByteBuffer) all).slice().order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
+            raw = ((ByteBuffer) all).slice().order(ByteOrder.LITTLE_ENDIAN);
+            shared = raw.asIntBuffer();
         } finally {
             try {
                 Os.close(fd);
             } catch (ErrnoException ignored) {
             }
         }
+        frameW = v[0];
+        frameH = v[1];
         stride = v[2] / 4;
+        rgba = v.length >= 5 && v[4] != 0;
         // What is in the memory can be of another size still. All of it is drawn next, and shown then.
-        next = blank(v[0], v[1]);
-        frame = blank(v[0], v[1]);
-        last = new Rect();
+        for (int i = 0; i < ring.length; i++) {
+            ring[i] = blank(frameW, frameH);
+            stale[i].setEmpty();
+        }
+        ringAt = 0;
+        frame = ring[0];
     }
 
     private static Bitmap blank(int w, int h) {
@@ -328,23 +375,33 @@ final class Link {
                 copy(v[0], v[1], v[2], v[3]);
                 break;
             }
-            case 'G':
-                listener.onDirect(numbers(line)[0] != 0);
-                break;
-            case 'A': {
+            case 'H': {
                 int[] v = numbers(line);
-                listener.onApi(v[0], v[1]);
+                if (v.length >= 4 && ahbFd >= 0) {
+                    DirectFrame.Swapchain sw = DirectFrame.receive(ahbFd, v[0], v[3]);
+                    if (sw != null) {
+                        DirectFrame.Swapchain prev = directSwap;
+                        directFrame = null;
+                        directRect = null;
+                        directSwap = sw;
+                        if (prev != null) prev.close();
+                    }
+                }
                 break;
             }
-            case 'C': {
+            case 'D': {
                 int[] v = numbers(line);
-                if (direct == null || !direct.configure(v[0], v[1], v[2])) send("F");  // the window draws again
-                break;
-            }
-            case 'Q': {
-                int slot = numbers(line)[0];
-                boolean ok = direct != null && direct.show(slot);
-                send("D " + (ok ? slot : -1));
+                if (v.length < 6 || v[0] == 0) {
+                    directFrame = null;
+                    directRect = null;
+                    if (frame != null) listener.onFrame(frame);
+                } else if (directSwap != null && directSwap.id == v[0] && v[1] >= 0 && v[1] < directSwap.bitmaps.length) {
+                    directFrame = directSwap.bitmaps[v[1]];
+                    directRect = new Rect(v[2], v[3], v[2] + v[4], v[3] + v[5]);
+                    directLeft = v.length > 7 ? v[6] : 0;
+                    directRight = v.length > 7 ? v[7] : 0;
+                    if (frame != null) listener.onFrame(frame);
+                }
                 break;
             }
             case 'i': {
@@ -366,6 +423,12 @@ final class Link {
             case 'q':
                 listener.onPointerShape(numbers(line)[0]);
                 break;
+            case 'r': {
+                String[] f = line.split(" ");
+                listener.onPointerPicture(picture(f[6], Integer.parseInt(f[4]), Integer.parseInt(f[5])),
+                        Integer.parseInt(f[1]), Integer.parseInt(f[2]), Integer.parseInt(f[3]));
+                break;
+            }
             case 'c': {
                 int[] v = numbers(line);
                 listener.onCursor(v[0], v[1], v[2]);
@@ -395,9 +458,7 @@ final class Link {
             case 'o': {
                 String[] f = line.split(" ");
                 int size = Integer.parseInt(f[2]);
-                int[] px = new int[size * size];
-                for (int i = 0; i < px.length; i++) px[i] = Integer.parseUnsignedInt(f[3].substring(i * 8, i * 8 + 8), 16);
-                listener.onIcon(Long.parseLong(f[1]), Bitmap.createBitmap(px, size, size, Bitmap.Config.ARGB_8888));
+                listener.onIcon(Long.parseLong(f[1]), picture(f[3], size, size));
                 break;
             }
             case 'a':
@@ -428,6 +489,13 @@ final class Link {
         }
     }
 
+    /** A picture as the host writes it: eight digits a pixel. */
+    private static Bitmap picture(String hex, int width, int height) {
+        int[] px = new int[width * height];
+        for (int i = 0; i < px.length; i++) px[i] = Integer.parseUnsignedInt(hex.substring(i * 8, i * 8 + 8), 16);
+        return Bitmap.createBitmap(px, width, height, Bitmap.Config.ARGB_8888);
+    }
+
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final List<Bitmap> DRAWN = new ArrayList<>();  // what Android has not taken the pixels of yet
 
@@ -450,37 +518,83 @@ final class Link {
         canvas.drawBitmap(frame, null, to, paint);
     }
 
-    /** Copies a part of the shared frame into the bitmap that is not shown, and shows that. */
+    /** Copies a part of the shared frame into a free bitmap of the triple-buffered ring, and shows it. */
     private void copy(int x, int y, int w, int h) {
-        if (shared == null || frame == null || w <= 0 || h <= 0) return;
-        // Not copyPixelsFromBuffer: Windows has blue in the lowest byte, a bitmap red, and setPixels swaps them. The highest
-        // byte may be anything, since the bitmap has no alpha.
-        int needed = w * h;
-        if (row.length < needed) row = new int[needed];
-        for (int j = 0; j < h; j++) {
-            shared.position((y + j) * stride + x);
-            shared.get(row, j * w, w);
+        if (raw == null || frame == null || w <= 0 || h <= 0) return;
+        final boolean fullRgba = rgba && stride == frameW
+                && ((x == 0 && y == 0 && w == frameW && h == frameH) || (long) w * h * 2 >= (long) frameW * frameH);
+        Rect changed = fullRgba ? new Rect(0, 0, frameW, frameH) : new Rect(x, y, x + w, y + h);
+        if (!fullRgba) {
+            if (rgba) {
+                int rowBytes = w * 4, needed = rowBytes * h;
+                if (patchBytes.length < needed) {
+                    patchBytes = new byte[needed];
+                    patchBuf = ByteBuffer.wrap(patchBytes);
+                }
+                int strideBytes = stride * 4;
+                for (int j = 0; j < h; j++) {
+                    ((Buffer) raw).position((y + j) * strideBytes + x * 4);
+                    raw.get(patchBytes, j * rowBytes, rowBytes);
+                }
+            } else {
+                int needed = w * h;
+                if (row.length < needed) row = new int[needed];
+                for (int j = 0; j < h; j++) {
+                    ((Buffer) shared).position((y + j) * stride + x);
+                    shared.get(row, j * w, w);
+                }
+            }
+            send("g");  // the host waits for it before it draws the next picture into the same memory
         }
-        send("g");  // the host waits for it before it draws the next picture into the same memory
-        Rect changed = new Rect(x, y, x + w, y + h);
+        int nextIdx;
         synchronized (DRAWN) {
+            int first = (ringAt + 1) % ring.length;
+            int second = (ringAt + 2) % ring.length;
+            nextIdx = DRAWN.contains(ring[first]) && !DRAWN.contains(ring[second]) ? second : first;
             try {
-                while (DRAWN.contains(next)) DRAWN.wait();
+                while (DRAWN.contains(ring[nextIdx])) DRAWN.wait();
             } catch (InterruptedException e) {
+                if (fullRgba) send("g");
                 return;
             }
-            if (!changed.contains(last)) {
-                Canvas rest = new Canvas(next);
-                rest.clipRect(last);
-                rest.clipOutRect(changed);
-                rest.drawBitmap(frame, 0, 0, null);
+            Bitmap target = ring[nextIdx];
+            if (fullRgba) {
+                ((Buffer) raw).clear();
+                ((Buffer) raw).limit(frameW * frameH * 4);
+                target.copyPixelsFromBuffer(raw);
+                ((Buffer) raw).clear();
+                send("g");
+            } else {
+                Rect missing = stale[nextIdx];
+                if (!missing.isEmpty() && !changed.contains(missing)) {
+                    Canvas rest = new Canvas(target);
+                    rest.clipRect(missing);
+                    rest.clipOutRect(changed);
+                    rest.drawBitmap(frame, 0, 0, null);
+                }
+                if (rgba) {
+                    int needed = w * h * 4;
+                    if (patch == null || patch.getAllocationByteCount() < needed) {
+                        patch = blank(w, h);
+                    } else if (patch.getWidth() != w || patch.getHeight() != h) {
+                        patch.reconfigure(w, h, Bitmap.Config.ARGB_8888);
+                        patch.setHasAlpha(false);
+                    }
+                    ((Buffer) patchBuf).position(0);
+                    ((Buffer) patchBuf).limit(needed);
+                    patch.copyPixelsFromBuffer(patchBuf);
+                    new Canvas(target).drawBitmap(patch, x, y, null);
+                } else {
+                    target.setPixels(row, 0, w, x, y, w, h);
+                }
             }
-            next.setPixels(row, 0, w, x, y, w, h);
+            stale[nextIdx].setEmpty();
+            for (int i = 0; i < ring.length; i++) {
+                if (i != nextIdx) stale[i].union(changed);
+            }
+            ringAt = nextIdx;
+            frame = target;
         }
-        Bitmap old = frame;
-        frame = next;
-        next = old;
-        last = changed;
         listener.onFrame(frame);
     }
 

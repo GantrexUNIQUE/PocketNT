@@ -147,6 +147,7 @@ static NTSTATUS create_named(Call& c, u64 handle_out, u32 access, u64 attrs, Obj
     if (path.empty()) {
         if (open_only) return st::OBJECT_PATH_SYNTAX_BAD;
         obj = make();
+        if (obj) obj->label = given_label(attrs);
     } else {
         std::lock_guard lk(wait_mutex());
         ke::Guard g;
@@ -163,6 +164,7 @@ static NTSTATUS create_named(Call& c, u64 handle_out, u32 access, u64 attrs, Obj
         } else {
             if (open_only) return st::OBJECT_NAME_NOT_FOUND;
             obj = make();
+            obj->label = given_label(attrs);
             if (ke::share(obj)) {
                 ke::set_name(obj->cell, path);
             } else {  // a type that stays in this process
@@ -472,6 +474,11 @@ NTSYS(NtDelayExecution) {
     if (!deadline_of(c.arg(1), deadline)) {
         // An infinite sleep still wakes for APCs when alertable.
     } else if (*gp<int64_t>(c.arg(1)) == 0) {
+        // SleepEx(0, TRUE) runs queued APCs even though it does not wait.
+        if (c.flag(0)) {
+            NTSTATUS s = poll_objects(c, none, false, true);
+            if (s != st::TIMEOUT) return s;
+        }
         sched_yield();
         return st::SUCCESS;
     }

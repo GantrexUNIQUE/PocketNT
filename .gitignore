@@ -28,3 +28,4 @@ build-apk/
 /PocketNT-*.txt
 /driver/turnip/*.so
 .openhands/
+__pycache__/

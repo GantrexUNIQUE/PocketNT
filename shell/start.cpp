@@ -29,6 +29,7 @@ static HWND g_window;
 static bool g_shown, g_looking;
 static ULONGLONG g_scanned;  // when the programs were last looked for
 static uint64_t g_generation;  // bumps when the programs or the pins change
+static bool g_shown, g_looking;
 static std::vector<Program> g_all;
 static std::vector<std::wstring> g_pins;
 static std::wstring g_typed;
@@ -266,7 +267,8 @@ static void place() {
     if (!g_shown || !g_frame) return;
     const float left = 1 - std::min<float>(1, static_cast<float>(GetTickCount64() - g_opened) / kSlideTime);
     const RECT work = ui::work_area();
-    const int x = taskbar::in_the_middle() ? std::max<int>(work.left + px(12), (work.left + work.right - g_frame->width) / 2) : work.left + px(12);
+    const int side = (Canvas::from_right ? GetSystemMetrics(SM_CXSCREEN) - work.right : work.left) + px(12);  // that the taskbar begins at
+    const int x = taskbar::in_the_middle() ? std::max<int>(side, (work.left + work.right - g_frame->width) / 2) : side;
     g_frame->show(g_window, x, work.bottom - px(12) - g_frame->height + static_cast<int>(left * left * px(24)),
                   255 - static_cast<int>(left * 150));
 }
@@ -318,7 +320,20 @@ static void look() {
     else g_looking = false;
 }
 
-static void hide() {
+static POINT g_pointer;  // where it was when the menu was opened
+
+// Whether that was a tap or a click beside the menu just now. The button is up again by then: a tap is over at once.
+static bool tapped_beside() {
+    POINT at;
+    RECT r;
+    LASTINPUTINFO last{sizeof last};
+    GetCursorPos(&at);
+    GetWindowRect(g_window, &r);
+    GetLastInputInfo(&last);
+    return !PtInRect(&r, at) && (at.x != g_pointer.x || at.y != g_pointer.y) && GetTickCount() - last.dwTime < 1000;
+}
+
+void hide() {
     if (!g_shown) return;
     g_shown = false;
     g_down = false;
@@ -336,6 +351,7 @@ static void show() {
     g_scroll = 0;
     g_selected = -1;
     g_opened = GetTickCount64();
+    GetCursorPos(&g_pointer);
     g_frame_old = true;
     // What was pinned meanwhile (from Android's file manager, too): read again each time the menu opens.
     g_pins = programs::pins();
@@ -344,8 +360,10 @@ static void show() {
     ShowWindow(g_window, SW_SHOW);
     SetForegroundWindow(g_window);
     SetFocus(g_window);
-    // What was installed since: not at every opening, which would load all the icons again for nothing.
-    if (!g_looking && (g_scanned == 0 || GetTickCount64() - g_scanned > 60000)) look();
+    SetTimer(g_window, kSlide, 15, nullptr);
+    // What was installed since the list was made: it is there in a moment, in this menu. Also the first time, which may be long
+    // after the desktop came up, and is where somebody looks for the program they have just installed.
+    look();
 }
 
 static void launch(int item) {
@@ -505,7 +523,7 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (LOWORD(wp) != WA_INACTIVE) return 0;
             // The desktop takes the keyboard when its icons are there, some seconds after the taskbar: a menu that was opened
             // meanwhile stays, unless a tap on the desktop closes it.
-            if (g_shown && GetTickCount64() - g_begun < 30000 && reinterpret_cast<HWND>(lp) == taskbar::desktop() && GetAsyncKeyState(VK_LBUTTON) >= 0)
+            if (g_shown && GetTickCount64() - g_begun < 30000 && reinterpret_cast<HWND>(lp) == taskbar::desktop() && GetAsyncKeyState(VK_LBUTTON) >= 0 && !tapped_beside())
                 PostMessageW(w, kBack, 0, 0);
             else hide();
             return 0;

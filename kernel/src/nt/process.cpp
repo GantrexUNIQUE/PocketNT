@@ -5,10 +5,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-
+#include "../crash.hpp"
 #include "../boot.hpp"
 #include "../image.hpp"
 #include "../hostinfo.hpp"
@@ -20,6 +17,7 @@
 #include "../syscall.hpp"
 #include "../vm.hpp"
 #include "disc.hpp"
+#include "debug.hpp"
 #include "token.hpp"
 
 namespace pn {
@@ -27,91 +25,6 @@ namespace pn {
 static u64 affinity_mask() {
     const u32 n = g_config.cpus;
     return n >= 64 ? ~0ull : (1ull << n) - 1;
-}
-
-static bool apply_host_affinity(int host_tid, u64 mask) {
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    for (u32 c = 0; c < g_config.cpus && c < 64; ++c)
-        if (mask & (1ull << c)) CPU_SET(c, &set);
-    if (CPU_COUNT(&set) == 0) return false;
-    return sched_setaffinity(host_tid, sizeof set, &set) == 0;
-}
-
-// POCKETNT_FAST_CORES=1 puts Windows programs on the fastest cores of the phone, as the
-// frequency table of the kernel says. Without it, or when the cores are all alike, every core.
-u64 default_process_affinity() {
-    static u64 mask = 0;
-    static bool ready = false;
-    if (ready) return mask;
-    ready = true;
-    const u64 all = affinity_mask();
-    mask = all;
-    const char* env = std::getenv("POCKETNT_FAST_CORES");
-    if (!env || !*env || !std::strcmp(env, "0")) return mask;
-    cpu_set_t here;
-    CPU_ZERO(&here);
-    if (sched_getaffinity(0, sizeof here, &here) != 0) return mask;
-    long freq[64] = {};
-    long best = 0;
-    for (u32 c = 0; c < g_config.cpus && c < 64; ++c) {
-        if (!CPU_ISSET(c, &here)) {
-            freq[c] = -1;
-            continue;
-        }
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", c);
-        long khz = 0;
-        if (FILE* f = std::fopen(path, "re")) {
-            if (std::fscanf(f, "%ld", &khz) != 1) khz = 0;
-            std::fclose(f);
-        }
-        freq[c] = khz;
-        if (khz > best) best = khz;
-    }
-    if (best <= 0) return mask;
-    u64 fast = 0;
-    for (u32 c = 0; c < g_config.cpus && c < 64; ++c)
-        if (freq[c] == best) fast |= 1ull << c;
-    if (fast && fast != all) mask = fast;
-    return mask;
-}
-
-u64 process_affinity_mask() {
-    const u64 m = process().affinity;
-    return m ? m : default_process_affinity();
-}
-
-u64 thread_affinity_mask(const Thread& th) {
-    if (th.affinity) return th.affinity;
-    return th.remote ? affinity_mask() : process_affinity_mask();
-}
-
-bool set_thread_affinity_mask(Thread& th, u64 mask) {
-    if (!mask || (mask & ~affinity_mask())) return false;
-    th.affinity = mask;
-    if (th.host_tid > 0) apply_host_affinity(th.host_tid, mask);
-    return true;
-}
-
-bool set_process_affinity_mask(Process& p, u64 mask) {
-    if (!mask || (mask & ~affinity_mask())) return false;
-    p.affinity = mask;
-    for (auto& t : live_threads()) {
-        t->affinity = mask;
-        if (t->host_tid > 0) apply_host_affinity(t->host_tid, mask);
-    }
-    return true;
-}
-
-void apply_startup_affinity() {
-    const u64 m = default_process_affinity();
-    if (m != affinity_mask()) apply_host_affinity(0, m);
-}
-
-void apply_thread_affinity(Thread& th) {
-    const u64 m = thread_affinity_mask(th);
-    if (m != affinity_mask()) apply_host_affinity(0, m);
 }
 
 static bool is_self_process(u64 h) {
@@ -232,7 +145,7 @@ static NTSTATUS query_remote_process(Process& p, u32 cls, u64 buf, u32 len, u32*
                 int32_t BasePriority;
                 u32 pad1;
                 u64 UniqueProcessId, InheritedFromUniqueProcessId;
-            } pbi{status, 0, p.peb, p.affinity ? p.affinity : affinity_mask(), 8, 0, p.pid, p.cell ? p.cell->parent : process().pid};
+            } pbi{status, 0, p.peb, affinity_mask(), 8, 0, p.pid, p.cell ? p.cell->parent : process().pid};
             if (len == 0x40) {
                 struct {
                     u64 Size;
@@ -257,7 +170,7 @@ static NTSTATUS query_remote_process(Process& p, u32 cls, u64 buf, u32 len, u32*
         case 0x3C: return put_ustring_info(buf, len, ret, p.command_line);  // ProcessCommandLineInformation
         case 0x1A: return put_fixed<u64>(buf, len, ret, runs_x86(p.image) && p.peb ? p.peb + kWowPeb : 0);  // ProcessWow64Information
         case 0x12: return put_fixed<u16>(buf, len, ret, u16(priority_class(p.host_pid) << 8));
-        case 0x15: return put_fixed<u64>(buf, len, ret, p.affinity ? p.affinity : affinity_mask());  // ProcessAffinityMask
+        case 0x15: return put_fixed<u64>(buf, len, ret, affinity_mask());  // ProcessAffinityMask
         case 0x16: return put_fixed<u32>(buf, len, ret, 0);                // ProcessPriorityBoost (enabled)
         case 0x18: return put_fixed<u32>(buf, len, ret, p.session);  // ProcessSessionInformation
         case 0x0C: return put_fixed<u32>(buf, len, ret, 0);  // ProcessDefaultHardErrorMode
@@ -292,17 +205,26 @@ static NTSTATUS check_answer(Call& c, u32 size) {
     return len == size ? st::SUCCESS : st::INFO_LENGTH_MISMATCH;
 }
 
-// ProcessDebugPort, ProcessDebugObjectHandle and ProcessDebugFlags, of this process or another: nobody is debugged here.
+// ProcessDebugPort, ProcessDebugObjectHandle and ProcessDebugFlags, of this process or another.
 static NTSTATUS query_debugger(Call& c, u32 cls) {
-    const bool flags = cls == 0x1F;
-    const u32 size = flags ? 4 : 8;
+    const u32 size = cls == 0x1F ? 4 : 8;
     NTSTATUS s = check_answer(c, size);
     if (!nt_success(s)) return s;
-    if (const u64 h = c.arg(0); h != kCurrentProcess && !ref_as<Process>(h, ObjType::Process, s)) return s;
-    const u64 v = flags;  // they are 1 without a debugger
+    std::shared_ptr<Process> p;
+    if (const u64 h = c.arg(0); h == kCurrentProcess) p = process_ref();
+    else if (p = ref_as<Process>(h, ObjType::Process, s); !p) return s;
+    const DebuggerLink by = debugger_of(*p);
+    u64 v = 0;
+    if (cls == 0x1F) {
+        v = !by.host;  // 1 without a debugger
+    } else if (by.host) {
+        v = ~0ull;
+        // Only the debugger itself has the object; others just learn that there is one.
+        if (auto dbg = cls == 0x1E && by.host == getpid() ? find_debug_object_by_id(by.object) : nullptr) v = handles().insert(dbg, 0x1F000F);
+    }
     std::memcpy(gp<void>(c.arg(2)), &v, size);
     if (u32* ret = out_ptr<u32>(c.arg(4))) *ret = size;  // last: some give one address for both, and expect the length there
-    return cls == 0x1E ? st::PORT_NOT_SET : st::SUCCESS;
+    return cls == 0x1E && !by.host ? st::PORT_NOT_SET : st::SUCCESS;
 }
 
 // ProcessImageFileMapping: whether the file whose handle is in the buffer is the one that the process runs, under this name or another.
@@ -353,7 +275,7 @@ NTSYS(NtQueryInformationProcess) {
                 int32_t BasePriority;
                 u32 pad1;
                 u64 UniqueProcessId, InheritedFromUniqueProcessId;
-            } pbi{p.exit_status, 0, p.peb, process_affinity_mask(), 8, 0, p.pid, p.cell ? p.cell->parent : 0};
+            } pbi{p.exit_status, 0, p.peb, affinity_mask(), 8, 0, p.pid, p.cell ? p.cell->parent : 0};
             if (len == 0x40) {
                 struct {
                     u64 Size;
@@ -405,7 +327,7 @@ NTSYS(NtQueryInformationProcess) {
             for (size_t i = 0; i < all.size(); ++i) gp<u32>(buf)[i] = static_cast<u32>(all[i].first);
             return st::SUCCESS;
         }
-        case 0x15: return put_fixed<u64>(buf, len, ret, process_affinity_mask());  // ProcessAffinityMask
+        case 0x15: return put_fixed<u64>(buf, len, ret, affinity_mask());  // ProcessAffinityMask
         case 0x16: return put_fixed<u32>(buf, len, ret, 0);                // ProcessPriorityBoost (enabled)
         case 0x18: return put_fixed<u32>(buf, len, ret, p.session); // ProcessSessionInformation
         case 0x1A: return put_fixed<u64>(buf, len, ret, g_wow ? p.peb + kWowPeb : 0);  // ProcessWow64Information
@@ -512,22 +434,6 @@ static NTSTATUS reserve_stack(u64 buf, u32 len) {
 
 NTSYS(NtSetInformationProcess) {
     if (c.arg32(1) == 0x23 && is_self_process(c.arg(0))) return replace_tls(c.arg(2), c.arg32(3));
-    if (c.arg32(1) == 0x15) {  // ProcessAffinityMask
-        auto rp = remote_process(c.arg(0));
-        if (!rp && !is_self_process(c.arg(0))) return st::INVALID_HANDLE;
-        if (c.arg32(3) < sizeof(u64)) return st::INFO_LENGTH_MISMATCH;
-        const u64 mask = *gp<u64>(c.arg(2));
-        if (!mask || (mask & ~affinity_mask())) return st::INVALID_PARAMETER;
-        if (rp) {  // a child has its own kernel: it sets its threads
-            ke::Message q{}, a{};
-            q.op = RpcOp::Affinity;
-            q.a[0] = mask;
-            if (!ke::call(rp->host_pid, q, a)) return st::PROCESS_IS_TERMINATING;
-            if (nt_success(a.status)) rp->affinity = mask;
-            return a.status;
-        }
-        return set_process_affinity_mask(process(), mask) ? st::SUCCESS : st::INVALID_PARAMETER;
-    }
     if (c.arg32(1) == 0x29 && is_self_process(c.arg(0))) return reserve_stack(c.arg(2), c.arg32(3));
     // ProcessPriorityClass {Foreground u8, PriorityClass u8} and ProcessPriorityClassEx {valid u16: 2 the class,
     // PriorityClass u8, Foreground u8}
@@ -541,6 +447,16 @@ NTSYS(NtSetInformationProcess) {
     if (c.arg32(1) == 0x0C) {  // ProcessDefaultHardErrorMode
         if (c.arg32(3) < 4) return st::INFO_LENGTH_MISMATCH;
         if (is_self_process(c.arg(0))) process().error_mode = *gp<u32>(c.arg(2));
+        return st::SUCCESS;
+    }
+    if (c.arg32(1) == 0x1F) {  // ProcessDebugFlags: 1 if what it starts is debugged, too
+        if (c.arg32(3) != 4) return st::INFO_LENGTH_MISMATCH;
+        if (!AddressSpace::get().readable(c.arg(2), 4)) return st::ACCESS_VIOLATION;
+        NTSTATUS s = st::SUCCESS;
+        auto p = c.arg(0) == kCurrentProcess ? process_ref() : ref_as<Process>(c.arg(0), ObjType::Process, s);
+        if (!p) return s;
+        p->no_debug_inherit = !(*gp<u32>(c.arg(2)) & 1);
+        if (p->cell) p->cell->no_debug_inherit = p->no_debug_inherit;
         return st::SUCCESS;
     }
     // Routine classes accepted without log spam so .NET/Electron startups do not flood POCKETNT_LOG_LIMIT.
@@ -588,7 +504,7 @@ NTSYS(NtQueryInformationThread) {
                 u64 AffinityMask;
                 int32_t Priority, BasePriority;
             } tbi{th->exit_status, 0, th->teb, th->remote ? th->remote->pid : process().pid, th->tid,
-                  thread_affinity_mask(*th), 8, 0};
+                  affinity_mask(), 8, 0};
             return put_fixed(buf, len, ret, tbi);
         }
         case 0x1D: {  // ThreadWow64Context: wow64.dll keeps what the 32-bit code had when it last called, behind a machine word
@@ -664,7 +580,7 @@ NTSYS(NtQueryInformationThread) {
             struct {
                 u64 Mask;
                 u16 Group, Reserved[3];
-            } ga{thread_affinity_mask(*th), 0, {0, 0, 0}};
+            } ga{affinity_mask(), 0, {0, 0, 0}};
             return put_fixed(buf, len, ret, ga);
         }
         case 0x2A: return put_fixed<u32>(buf, len, ret, 0);  // ThreadDynamicCodePolicyInfo
@@ -687,25 +603,6 @@ NTSYS(NtSetInformationThread) {
     NTSTATUS s;
     auto th = thread_of(c, c.arg(0), s);
     if (!th) return s;
-    if (c.arg32(1) == 4 || c.arg32(1) == 0x29) {  // ThreadAffinityMask, ThreadActualGroupAffinity
-        if (th->remote) return st::NOT_SUPPORTED;
-        u64 mask = 0;
-        if (c.arg32(1) == 4) {
-            if (c.arg32(3) < sizeof(u64)) return st::INFO_LENGTH_MISMATCH;
-            mask = *gp<u64>(c.arg(2));
-        } else {
-            struct {
-                u64 Mask;
-                u16 Group, Reserved[3];
-            } ga{};
-            if (c.arg32(3) < sizeof ga) return st::INFO_LENGTH_MISMATCH;
-            std::memcpy(&ga, gp<void>(c.arg(2)), sizeof ga);
-            if (ga.Group != 0) return st::INVALID_PARAMETER;
-            mask = ga.Mask;
-        }
-        if (!mask || (mask & ~affinity_mask())) return st::INVALID_PARAMETER;
-        return set_thread_affinity_mask(*th, mask) ? st::SUCCESS : st::INVALID_PARAMETER;
-    }
     // ThreadManageWritesToExecutableMemory {Version : 8, ProcessEnableWriteExceptions : 1, ThreadAllowWrites : 1}
     if (c.arg32(1) == 0x30 && c.arg32(3) >= 4) th->writes_code = *gp<u32>(c.arg(2)) >> 9 & 1;
     if (c.arg32(1) == 5) {  // ThreadImpersonationToken
@@ -790,6 +687,10 @@ NTSYS(NtRaiseException) {
     bool first_chance = c.flag(2);
     if (g_ec && rec.ExceptionCode == 0x40000038) rec.ExceptionCode = 0x80000003;  // STATUS_EMULATION_BREAKPOINT
     if (!first_chance) {
+        load_context(c, ctx);
+        if (debug_notify_exception(c.uc, rec, false)) {
+            return st::SUCCESS;
+        }
         const u64 pc = static_cast<u64>(rec.ExceptionAddress);
         MemInfo m{};
         const bool have_mod = pc != 0 && AddressSpace::get().query(pc & ~0xFFFull, m) && m.AllocationBase != 0;
@@ -801,44 +702,23 @@ NTSYS(NtRaiseException) {
             logf("[exception] unhandled exception %08x at %llx, terminating", rec.ExceptionCode,
                  (unsigned long long)pc);
         }
-        if (rec.ExceptionCode == st::STACK_OVERFLOW && t_self && t_self->teb) {
-            // Which thread ran out, and how much stack it had: the main thread or a worker says a lot.
-            logf("[exception]   thread %u ran out of stack, which was %llx..%llx", t_self->tid,
-                 (unsigned long long)*gp<u64>(t_self->teb + 0x10), (unsigned long long)*gp<u64>(t_self->teb + 0x08));
-        }
         if (rec.ExceptionCode == st::ACCESS_VIOLATION && rec.NumberParameters >= 2) {
             const u64 kind = rec.ExceptionInformation[0];
             logf("[exception]   fault: %s %llx",
                  kind == 1 ? "write" : kind == 8 ? "execute" : "read",
                  (unsigned long long)rec.ExceptionInformation[1]);
         }
-        if (rec.ExceptionCode == st::ILLEGAL_INSTRUCTION && AddressSpace::get().readable(pc, 8)) {
-            const u8* b = gp<u8>(pc);
-            logf("[exception] illegal instruction bytes at %llx: %02x %02x %02x %02x %02x %02x %02x %02x",
-                 (unsigned long long)pc, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
-            // UD2 (0F 0B) is a deliberate trap (assert / unreachable). Skip it instead of killing the program.
-            if (b[0] == 0x0F && b[1] == 0x0B) {
-                logf("[exception] UD2 trap skipped at %llx (workaround)", (unsigned long long)pc);
-                load_context(c, ctx);
-                uc_pc(c.uc) += 2;
-                c.replaced = true;
-                return st::SUCCESS;
-            }
-        }
-        load_context(c, ctx);
         dump_state(c.uc, 0);  // a user's log says where it was
+        crash_ends(c.uc, "ended by an exception that it did not handle:", rec.ExceptionCode, &rec);
         exit_process(rec.ExceptionCode);
     }
     load_context(c, ctx);
-    if (g_verbose >= 1) {
-        logf("[exception] raised %08x at %llx", rec.ExceptionCode, (unsigned long long)rec.ExceptionAddress);
-        const u64 epc = static_cast<u64>(rec.ExceptionAddress);
-        if (rec.ExceptionCode == st::ILLEGAL_INSTRUCTION && AddressSpace::get().readable(epc, 8)) {
-            const u8* b = gp<u8>(epc);
-            logf("[exception] illegal instruction bytes at %llx: %02x %02x %02x %02x %02x %02x %02x %02x",
-                 (unsigned long long)epc, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
-        }
+    if (debug_notify_exception(c.uc, rec, true)) {
+        return st::SUCCESS;
     }
+    if (g_verbose >= 1)
+        logf("[exception] raised %08x at %llx", rec.ExceptionCode, (unsigned long long)rec.ExceptionAddress);
+    crash_seen(c.uc, rec);
     raise_exception(c.uc, rec);
     return st::SUCCESS;
 }
@@ -847,7 +727,21 @@ NTSYS(NtGetContextThread) {
     NTSTATUS s;
     auto th = thread_of(c, c.arg(0), s);
     if (!th) return s;
-    if (th->remote) return st::NOT_SUPPORTED;
+    if (th->remote) {
+        auto* out = gp<Context>(c.arg(1));
+        if (!out) return st::ACCESS_VIOLATION;
+        u32 flags = out->ContextFlags;
+        ke::Message q, a;
+        q.op = RpcOp::GetContextThread;
+        q.a[0] = th->tid;
+        q.a[1] = flags;
+        if (!ke::call(th->remote->host_pid, q, a)) return st::PROCESS_IS_TERMINATING;
+        if (!nt_success(a.status)) return a.status;
+        if (a.data.size() < sizeof(Context)) return st::UNSUCCESSFUL;
+        std::memcpy(out, a.data.data(), sizeof(Context));
+        out->ContextFlags = flags;
+        return st::SUCCESS;
+    }
     auto* out = gp<Context>(c.arg(1));
     u32 flags = out->ContextFlags;
     Context cur;
@@ -866,7 +760,16 @@ NTSYS(NtSetContextThread) {
     NTSTATUS s;
     auto th = thread_of(c, c.arg(0), s);
     if (!th) return s;
-    if (th->remote) return st::NOT_SUPPORTED;
+    if (th->remote) {
+        const auto* in = gp<Context>(c.arg(1));
+        if (!in) return st::ACCESS_VIOLATION;
+        ke::Message q, a;
+        q.op = RpcOp::SetContextThread;
+        q.a[0] = th->tid;
+        q.data.assign(reinterpret_cast<const char*>(in), sizeof(Context));
+        if (!ke::call(th->remote->host_pid, q, a)) return st::PROCESS_IS_TERMINATING;
+        return a.status;
+    }
     if (th.get() != c.th) {
         Context ctx;
         std::memcpy(&ctx, gp<void>(c.arg(1)), sizeof(ctx));
@@ -877,6 +780,21 @@ NTSYS(NtSetContextThread) {
 }
 
 // ---- termination ----------------------------------------------------------------------------
+
+void end_remote(Process& p, u32 status) {
+    const DebuggerLink debugger = debugger_of(p);
+    {
+        win32k::UserGuard user;
+        std::lock_guard lk(wait_mutex());
+        if (p.exit_status != st::PENDING) return;
+        p.exit_status = status;  // the reaper sees the socket close and keeps this status
+        ke::Guard g;
+        if (p.cell && p.cell->exit_status == st::PENDING) p.cell->exit_status = status;
+        if (p.cell) ke::keep_usage(p.cell);
+        win32k::kill_process(p.host_pid);
+    }
+    debug_process_gone(debugger, p.pid, p.main_tid, status);
+}
 
 NTSYS(NtTerminateProcess) {
     u64 h = c.arg(0);
@@ -890,6 +808,14 @@ NTSYS(NtTerminateProcess) {
         // A process that ends on an error: where it decided to.
         logf("[process] terminating with 0x%x from%s", status, cpu_callers(c.uc, 16).c_str());
     }
+    // Not what programs say with a small negative number, nor Ctrl+C.
+    if (status >= 0x80000000u && status < 0xFFFF0000u && status != 0xC000013A) {
+        if (auto other = h ? remote_process(h) : nullptr) {
+            if (!other->stand_in && other->status() == st::PENDING) crash_ended(*other, status);
+        } else if (h == 0 || is_self_process(h)) {
+            crash_ends(c.uc, "ended itself", status);
+        }
+    }
     if (h == 0) {
         // Ends every other thread; the caller goes on to run DLL detach and exit.
         stop_other_threads();
@@ -897,15 +823,7 @@ NTSYS(NtTerminateProcess) {
     }
     if (auto rp = remote_process(h)) {
         if (rp->stand_in) return st::ACCESS_DENIED;
-        win32k::UserGuard user;
-        std::lock_guard lk(wait_mutex());
-        if (rp->exit_status == st::PENDING) {
-            rp->exit_status = status;  // the reaper sees the socket close and keeps this status
-            ke::Guard g;
-            if (rp->cell && rp->cell->exit_status == st::PENDING) rp->cell->exit_status = status;
-            if (rp->cell) ke::keep_usage(rp->cell);
-            win32k::kill_process(rp->host_pid);
-        }
+        end_remote(*rp, status);
         return st::SUCCESS;
     }
     if (!is_self_process(h)) return st::NOT_SUPPORTED;
@@ -922,7 +840,14 @@ NTSYS(NtTerminateThread) {
     NTSTATUS s;
     auto th = thread_of(c, h, s);
     if (!th) return s;
-    if (th->remote) return st::NOT_SUPPORTED;
+    if (th->remote) {
+        ke::Message q, a;
+        q.op = RpcOp::TerminateThread;
+        q.a[0] = th->tid;
+        q.a[1] = status;
+        if (!ke::call(th->remote->host_pid, q, a)) return st::PROCESS_IS_TERMINATING;
+        return a.status;
+    }
     // The translator of 32-bit programs waits forever for a thread that ended in translated code, or with its lock. SuspendThread gets the
     // thread out of there: what wow64.dll calls for that is called here first.
     if (!kX64 && g_wow && th->started && !th->exited) {
@@ -953,6 +878,43 @@ NTSYS(NtTerminateThread) {
 constexpr u32 THREAD_CREATE_FLAGS_CREATE_SUSPENDED = 0x1;
 
 NTSYS(NtCreateThreadEx) {
+    if (auto rp = remote_process(c.arg(3))) {
+        // Only for its debugger, which breaks into it this way: a thread of another process does not say when it ends yet, so that who
+        // waits for it would wait until the process ends.
+        if (debugger_of(*rp).host != getpid()) return st::NOT_SUPPORTED;
+        u64 start = c.arg(4), param = c.arg(5);
+        u32 flags = c.arg32(6);
+        u64 reserve = c.arg(9), commit = c.arg(8);
+        ke::Message q, a;
+        q.op = RpcOp::CreateThread;
+        q.a[0] = start;
+        q.a[1] = param;
+        q.a[2] = flags;
+        q.a[3] = reserve;
+        q.a[4] = commit;
+        if (!ke::call(rp->host_pid, q, a)) return st::PROCESS_IS_TERMINATING;
+        if (!nt_success(a.status)) return a.status;
+        u64 tid = a.a[0];
+        u64 teb = a.a[1];
+        auto th = remote_thread(rp, tid);
+        th->teb = teb;
+        th->start = start;
+        put_word(c.arg(0), handles().insert(th, c.arg32(1) ? c.arg32(1) : 0x1FFFFF, handle_attributes(c.arg(2))));
+        if (u64 al = c.arg(10)) {
+            u64 total = *gp<u64>(al);
+            for (u64 at = al + 8; at + 32 <= al + total; at += 32) {
+                u64 attr = *gp<u64>(at), size = *gp<u64>(at + 8), val = *gp<u64>(at + 16);
+                if ((attr & 0xFFFF) == 3 && size >= 16) {  // PsAttributeClientId
+                    *gp<u64>(val) = rp->pid;
+                    *gp<u64>(val + 8) = tid;
+                } else if ((attr & 0xFFFF) == 4 && size >= 8) {  // PsAttributeTebAddress
+                    *gp<u64>(val) = teb;
+                }
+            }
+        }
+        PN_INFO("[thread] remote thread %llu created in pid %llu at %llx", (unsigned long long)tid, (unsigned long long)rp->pid, (unsigned long long)start);
+        return st::SUCCESS;
+    }
     if (!is_self_process(c.arg(3))) return st::NOT_SUPPORTED;
     u64 start = c.arg(4), param = c.arg(5);
     u32 flags = c.arg32(6);
@@ -983,9 +945,17 @@ NTSYS(NtResumeThread) {
     auto th = thread_of(c, c.arg(0), s);
     if (!th) return s;
     if (th->remote) {
-        const bool woke = resume_remote(*th->remote);
-        if (c.arg(1)) *gp<u32>(c.arg(1)) = woke ? 1 : 0;
-        return st::SUCCESS;
+        if (th->remote->ctl >= 0 && !th->remote->remote_started && th->tid == th->remote->main_tid) {
+            const bool woke = resume_remote(*th->remote);
+            if (c.arg(1)) *gp<u32>(c.arg(1)) = woke ? 1 : 0;
+            return st::SUCCESS;
+        }
+        ke::Message q, a;
+        q.op = RpcOp::ResumeThread;
+        q.a[0] = th->tid;
+        if (!ke::call(th->remote->host_pid, q, a)) return st::PROCESS_IS_TERMINATING;
+        if (c.arg(1)) *gp<u32>(c.arg(1)) = static_cast<u32>(a.a[0]);
+        return a.status;
     }
     u32 previous = 0;
     s = resume_thread(*th, previous);
@@ -1004,7 +974,16 @@ NTSYS(NtResumeProcess) {
     NTSTATUS s;
     auto p = ref_as<Process>(c.arg(0), ObjType::Process, s);
     if (!p) return s;
-    if (p->remote) resume_remote(*p);
+    if (p->remote) {
+        if (p->ctl >= 0 && !p->remote_started) {
+            resume_remote(*p);
+            return st::SUCCESS;
+        }
+        ke::Message q, a;
+        q.op = RpcOp::ResumeProcess;
+        if (!ke::call(p->host_pid, q, a)) return st::PROCESS_IS_TERMINATING;
+        return a.status;
+    }
     return st::SUCCESS;
 }
 
@@ -1020,6 +999,12 @@ NTSYS(NtSuspendProcess) {
     NTSTATUS s;
     auto p = ref_as<Process>(c.arg(0), ObjType::Process, s);
     if (!p) return s;
+    if (p->remote) {
+        ke::Message q, a;
+        q.op = RpcOp::SuspendProcess;
+        if (!ke::call(p->host_pid, q, a)) return st::PROCESS_IS_TERMINATING;
+        return a.status;
+    }
     return st::NOT_SUPPORTED;
 }
 
@@ -1029,7 +1014,14 @@ NTSYS(NtSuspendThread) {
     NTSTATUS s;
     auto th = thread_of(c, c.arg(0), s);
     if (!th) return s;
-    if (th->remote) return st::NOT_SUPPORTED;
+    if (th->remote) {
+        ke::Message q, a;
+        q.op = RpcOp::SuspendThread;
+        q.a[0] = th->tid;
+        if (!ke::call(th->remote->host_pid, q, a)) return st::PROCESS_IS_TERMINATING;
+        if (nt_success(a.status) && c.arg(1)) *gp<u32>(c.arg(1)) = static_cast<u32>(a.a[0]);
+        return a.status;
+    }
     u32 previous = 0;
     s = suspend_thread(*th, previous);
     if (nt_success(s) && c.arg(1)) *gp<u32>(c.arg(1)) = previous;
@@ -1078,9 +1070,13 @@ NTSYS(NtAlertThread) {
     return st::SUCCESS;
 }
 
-NTSYS(NtGetCurrentProcessorNumber) { return static_cast<NTSTATUS>(std::max(0, sched_getcpu())); }
+// Linux numbers all processors of the computer, and a thread may run on any of them when Windows was told of fewer, as in a
+// container with a limit. Programs index what they keep for each processor with this number: it stays below their count.
+static int current_processor() { return std::max(0, sched_getcpu()) % static_cast<int>(std::max(1u, g_config.cpus)); }
+
+NTSYS(NtGetCurrentProcessorNumber) { return static_cast<NTSTATUS>(current_processor()); }
 NTSYS(NtGetCurrentProcessorNumberEx) {
-    int cpu = std::max(0, sched_getcpu());
+    int cpu = current_processor();
     if (c.arg(0)) {
         *gp<u16>(c.arg(0)) = 0;
         gp<u8>(c.arg(0))[2] = static_cast<u8>(cpu);

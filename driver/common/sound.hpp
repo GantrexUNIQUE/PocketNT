@@ -26,7 +26,7 @@ namespace sound {
 
 struct Stream {
     std::atomic<uint32_t> pid;  // whose it is; 0: free
-    std::atomic<uint32_t> recording;
+    std::atomic<uint32_t> recording;   // 0: play, 1: record (microphone), 2: loopback (what plays)
     std::atomic<uint32_t> running;
     std::atomic<uint32_t> restart;     // the sound process is to forget what it has: set by Reset
     std::atomic<uint32_t> gain[2];     // the bits of a float
@@ -46,6 +46,9 @@ struct Shared {
         std::atomic<uint32_t> peak[2];
     } level[2];                        // of everything that plays, and of the microphone
     std::atomic<uint32_t> silent;      // the sound process was waited for, and did not come
+    // What this phone turned out to need, in frames. Kept while Windows runs, so that nothing is late for the same reason twice.
+    std::atomic<uint32_t> cushion;     // more than usual between a program and the sound process
+    std::atomic<uint32_t> device;      // in the device's own buffer
     Stream streams[kStreams];
 };
 constexpr uint64_t kHeader = 16384;
@@ -58,7 +61,7 @@ inline Frame* ring(Shared* s, uint32_t stream) {
 
 // Requests to the device, as control codes: {Request} in, and frames or a Status out.
 constexpr uint32_t code(uint32_t n) { return 0x00228000 | n << 2; }
-constexpr uint32_t kOpen = code(1);    // Request.value: 1 to record
+constexpr uint32_t kOpen = code(1);    // Request.value: 0 to play, 1 to record, 2 for loopback capture
 constexpr uint32_t kStart = code(2);
 constexpr uint32_t kStop = code(3);
 constexpr uint32_t kReset = code(4);
@@ -78,6 +81,7 @@ struct Status {
     uint64_t written, read;  // frames
     uint32_t running, latency;
     float peak[2];
+    uint32_t cushion, reserved;
 };
 struct Master {
     float gain;

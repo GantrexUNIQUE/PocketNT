@@ -114,14 +114,17 @@ struct Client final : Object<IAudioClient3> {
         if (stream.is_open()) return AUDCLNT_E_ALREADY_INITIALIZED;
         if (mode != AUDCLNT_SHAREMODE_SHARED && mode != AUDCLNT_SHAREMODE_EXCLUSIVE) return E_INVALIDARG;
         if (mode == AUDCLNT_SHAREMODE_EXCLUSIVE) return AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED;
-        if (flags & AUDCLNT_STREAMFLAGS_LOOPBACK) return recording ? AUDCLNT_E_WRONG_ENDPOINT_TYPE : E_NOTIMPL;
+        const bool want_loopback = (flags & AUDCLNT_STREAMFLAGS_LOOPBACK) != 0;
+        if (want_loopback && recording) return AUDCLNT_E_WRONG_ENDPOINT_TYPE;
         Format parsed;
         if (!parsed.parse(f)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         if (parsed.rate != sound::kRate && !(flags & (AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_RATEADJUST)))
             return AUDCLNT_E_UNSUPPORTED_FORMAT;
-        if (!stream.open(recording, parsed)) return AUDCLNT_E_ENDPOINT_CREATE_FAILED;
-        // Enough headroom for event-driven playback under translation jitter; at most what the ring holds.
-        duration = std::clamp<REFERENCE_TIME>(duration, 500000, 20000000);
+        if (!stream.open(recording, parsed, want_loopback)) return AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+        loopback = want_loopback;
+        // Three periods at least, and more where that has turned out to be too little; at most what the ring holds.
+        const REFERENCE_TIME least = 300000 + REFERENCE_TIME(stream.cushion()) * 10000000 / sound::kRate;
+        duration = std::clamp<REFERENCE_TIME>(duration, least, 20000000);
         frames = static_cast<UINT32>((duration * parsed.rate + 9999999) / 10000000);
         this->flags = flags;
         piece.resize(size_t(frames) * parsed.align);
@@ -231,8 +234,9 @@ struct Client final : Object<IAudioClient3> {
         return Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, f, session_id);
     }
 
+    bool capturing() const { return recording || loopback; }
     UINT32 padding() {
-        if (recording) return std::min(stream.recorded(), frames);
+        if (capturing()) return std::min(stream.recorded(), frames);
         // First what was played: it only grows, up to what was written.
         UINT64 played = stream.played(), written = stream.written();
         return static_cast<UINT32>(std::min<UINT64>(written - std::min(played, written), frames));
@@ -250,10 +254,11 @@ struct Client final : Object<IAudioClient3> {
     static DWORD WINAPI pump(void* p) {
         auto* c = static_cast<Client*>(p);
         HANDLE quit = c->quit, event = c->event;
-        SetEvent(event);
+        const UINT32 period = std::max<UINT32>(1, c->stream.format().rate / 100);
+        if (!c->capturing()) SetEvent(event);
         while (WaitForSingleObject(quit, 0) == WAIT_TIMEOUT) {
             c->stream.wait();
-            if (!c->recording || c->stream.recorded()) SetEvent(event);
+            if (!c->capturing() || c->stream.recorded() >= period) SetEvent(event);
         }
         return 0;
     }
@@ -263,6 +268,7 @@ struct Client final : Object<IAudioClient3> {
     }
 
     const bool recording;
+    bool loopback = false;
     std::recursive_mutex mu;
     Stream stream;
     DWORD flags = 0;
@@ -301,17 +307,19 @@ struct Render final : Service<IAudioRenderClient> {
         if (client->asked) return AUDCLNT_E_OUT_OF_ORDER;
         if (n > client->frames - client->padding()) return AUDCLNT_E_BUFFER_TOO_LARGE;
         client->asked = n;
-        *out = client->piece.data();
+        if (n) *out = client->piece.data();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE ReleaseBuffer(UINT32 n, DWORD flags) override {
+        constexpr DWORD kUnnamed = 0x80000000;  // Windows takes it, and plays the buffer even if it is also said to be silent
+        if (!client->asked) return n ? AUDCLNT_E_OUT_OF_ORDER : S_OK;
+        if (flags & ~(AUDCLNT_BUFFERFLAGS_SILENT | kUnnamed)) return E_INVALIDARG;  // and the program still has the buffer
         if (!n) {
             client->asked = 0;
             return S_OK;
         }
-        if (!client->asked) return AUDCLNT_E_OUT_OF_ORDER;
         if (n > client->asked) return AUDCLNT_E_INVALID_SIZE;
-        client->stream.write(flags & AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : client->piece.data(), n);
+        client->stream.write(flags == AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : client->piece.data(), n);
         client->asked = 0;
         return S_OK;
     }
@@ -362,7 +370,7 @@ struct Clock final : Service<IAudioClock, IAudioClock2> {
         return nullptr;
     }
     UINT64 position() {
-        if (client->recording) return client->stream.taken();
+        if (client->capturing()) return client->stream.taken();
         UINT64 played = client->stream.played();
         UINT32 late = client->running ? client->stream.latency() : 0;
         // Never back: when the stream stops, what is on its way is still heard.
@@ -582,8 +590,8 @@ HRESULT Client::GetService(REFIID id, void** out) {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!stream.is_open()) return AUDCLNT_E_NOT_INITIALIZED;
-    if (IsEqualIID(id, __uuidof(IAudioRenderClient))) return recording ? AUDCLNT_E_WRONG_ENDPOINT_TYPE : hand_out(new Render(this), id, out);
-    if (IsEqualIID(id, __uuidof(IAudioCaptureClient))) return !recording ? AUDCLNT_E_WRONG_ENDPOINT_TYPE : hand_out(new Capture(this), id, out);
+    if (IsEqualIID(id, __uuidof(IAudioRenderClient))) return capturing() ? AUDCLNT_E_WRONG_ENDPOINT_TYPE : hand_out(new Render(this), id, out);
+    if (IsEqualIID(id, __uuidof(IAudioCaptureClient))) return !capturing() ? AUDCLNT_E_WRONG_ENDPOINT_TYPE : hand_out(new Capture(this), id, out);
     if (IsEqualIID(id, __uuidof(IAudioClock))) return hand_out(new Clock(this), id, out);
     if (IsEqualIID(id, __uuidof(IAudioClockAdjustment)))
         return flags & AUDCLNT_STREAMFLAGS_RATEADJUST ? hand_out(new ClockAdjustment(this), id, out) : E_INVALIDARG;
@@ -816,6 +824,11 @@ struct Factory final : Object<IClassFactory> {
         return S_OK;
     }
 };
+
+// Without names, for the media controls of a program (Windows.Media.MediaControl.dll): who wants to hear of keys such as "play", and who no
+// longer does. Nobody here sends them that way, but without these no program gets its controls, and some end for it.
+extern "C" HRESULT WINAPI PntMediaKeys(DWORD, IUnknown* who) { return who ? S_OK : E_POINTER; }
+extern "C" HRESULT WINAPI PntNoMediaKeys(IUnknown* who) { return who ? S_OK : E_POINTER; }
 
 // Two functions without a name, by which Windows' speech library asks for a part of a microphone that hears a word while the computer
 // sleeps. There is none. The library could not be loaded without them, and no program could speak.

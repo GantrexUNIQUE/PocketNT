@@ -21,6 +21,22 @@ constexpr u32 kGpuAdapter = 0x40000080;  // the kernel's handle of the adapter
 constexpr int kSocketFd = 3, kRingFd = 4;  // what the Vulkan process gets from the kernel; 0 to 2 are the usual ones
 constexpr u32 kArenaTail = 65536;        // the end of an arena stays free: constants are bound 64 KB at a time
 
+struct Place {  // memory in an arena
+    u32 arena = 0, offset = 0;
+};
+
+constexpr u32 kDirectSlots = 3;
+// A frame that went to the display directly. It lies behind the memory that a copy would be in (kDirectTail in what the driver tells
+// of that), for the present of that memory.
+struct DirectFrame {
+    u32 serial;         // the submission that draws it; 0: the memory has a copy
+    u32 swap_id, slot;
+    Place at;           // where the copy would be
+    u32 pitch, width, height;
+};
+constexpr u32 kDirectTail = 0x80000000;
+constexpr u32 direct_tail(u32 bytes) { return (bytes + 63) & ~63u; }
+
 struct Header {
     volatile u32 head;       // bytes written, ever
     volatile u32 tail;       // bytes read, ever
@@ -35,7 +51,15 @@ struct Header {
     u64 timestamp_frequency;
     u8 formats[192];         // Features of each DXGI format
     u32 wireframe;           // it draws only the edges of triangles if told so
+    u32 loads;               // shaders can read what they write to whatever its format
     volatile u32 answers, answer;  // Remote: how many arenas were asked for and answered, and the number of the last one or 0
+    // Frames that go to the display without a copy that the processor can read (DirectPresentCmd).
+    volatile u32 direct_present;   // the GPU process can do it
+    volatile u32 direct_swap_id;   // the images to present to, or 0: with a copy, as always
+    volatile u32 direct_width, direct_height;
+    volatile u32 direct_want, direct_have;  // the kernel asks for a copy after all: of direct_read
+    DirectFrame direct_read;
+    u32 older;  // the kernel, before it starts this: the driver draws right only without the newer ways (DeviceInfo)
 };
 enum Features : u8 { Sampled = 1, Target = 2, Blendable = 4, Depth = 8, Vertex = 16, Storage = 32, NoBuffers = 64, Filtered = 128 };
 
@@ -65,13 +89,11 @@ struct Remote {
     char file[48];
 };
 enum ArenaKind : u32 {
-    Upload,    // write-combined: fast to write, slow to read
-    Readback,  // cached
+    Upload,      // write-combined: fast to write, slow to read
+    Readback,    // cached
+    DirectSwap,  // Android AHardwareBuffer triple-buffered swapchain: size = (width << 32) | height
 };
 
-struct Place {  // memory in an arena
-    u32 arena = 0, offset = 0;
-};
 
 enum class Op : u32 {
     Pad, Flush, Present, Context,
@@ -81,7 +103,7 @@ enum class Op : u32 {
     VertexBuffers, IndexBuffer, Topology, Layout, Shader, Constants, Textures, Samplers, Targets, ComputeUavs, Viewports, Scissors, Blend,
     DepthState, Raster, StreamTargets,
     ClearTarget, ClearDepth, ClearUav, ClearRects, Draw, DrawIndexed, DrawIndirect, Dispatch, DispatchIndirect, DrawAuto, BeginQuery, EndQuery, Predicate,
-    CreateQuery, DestroyQuery, CopyCount,
+    CreateQuery, DestroyQuery, CopyCount, DirectPresent,
 };
 
 struct Command {
@@ -94,6 +116,7 @@ struct FlushCmd : Command { u32 serial, pad; };
 struct ContextCmd : Command { u32 id, end; };
 struct ObjectCmd : Command { u32 id, value; };
 struct PresentCmd : Command { u32 image, layer; Place to; u32 pitch, width, height, pad; };
+struct DirectPresentCmd : Command { u32 image, layer, width, height, slot, swap_id; };
 struct ImageCmd : Command {
     u32 id, format, dimension;  // 1 to 3
     u32 width, height, depth, mips, layers, samples, bind, misc, pad;
@@ -157,7 +180,7 @@ struct QueryResult {
 // over its output socket; it holds no pointers and is shared between Android and the kernel.
 struct DeviceInfo {
     static constexpr u32 kMagic = 0x494E4650;  // "PNFI"
-    static constexpr u32 kVersion = 1;
+    static constexpr u32 kVersion = 2;
     static constexpr u32 kMaxHeaps = 8;
     static constexpr u32 kHeapDeviceLocal = 1;  // VkMemoryHeap::flags
     static constexpr u32 kHeapMultiInstance = 2;
@@ -180,6 +203,8 @@ struct DeviceInfo {
         u32 flags = 0;
         u32 reserved = 0;
     } heaps[kMaxHeaps] = {};
+    u32 older = 0;        // it was tried, and draws right only without the newer ways
+    char why[1024] = {};  // not valid: what was wrong, and what was found
 };
 
 }  // namespace gpu

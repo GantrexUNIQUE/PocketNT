@@ -89,6 +89,13 @@ u64 hit_test(Window* w, i32 x, i32 y) {
     return 18;  // HTBORDER
 }
 
+// Whether WM_SETCURSOR shows at an edge that it can be dragged. Windows goes by the Size command of the window menu: without that menu
+// nothing says no. A maximized window without a button for that keeps its edges.
+static bool edges_can_move(u32 s) {
+    if (!(s & WS_SYSMENU)) return true;
+    return (s & WS_THICKFRAME) && !(s & WS_MINIMIZE) && !((s & WS_MAXIMIZE) && (s & WS_MAXIMIZEBOX));
+}
+
 // The mouse went down on a caption button: a command if it comes up there too.
 void track_button(Call& c, Window* w, u32 hit) {
     u64 h = w->hwnd;
@@ -205,6 +212,7 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
     case 0x85:  // WM_NCPAINT
         w->frame_ours = true;
         draw_frame(w);
+        menu_bar_by_program(c, w);
         return 0;
     case 0x86:  // WM_NCACTIVATE
         if (w->top_level() && w->nc_active != (wp != 0)) damage(w);
@@ -215,6 +223,7 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
         // With -1 the program draws its frame itself; what DWM draws changes all the same.
         if (w->glass) redraw_title(w);
         else draw_frame(w);
+        menu_bar_by_program(c, w);
         return 1;
     case 0x7f:  // WM_GETICON
         return wp == 1 ? w->icon : w->icon_small;
@@ -234,8 +243,17 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
         if (w->child() && w->parent() != desktop() && forward(c, w, msg, wp, lp)) return 1;
         if (w->dead) return 1;
         Window* k = window(wp);
-        if ((lp & 0xFFFF) == 1 && k && k->cls->cursor) input_state().cursor = k->cls->cursor;
-        return 0;
+        if (!k) return 0;
+        const u32 hit = lp & 0xFFFF, mouse = (lp >> 16) & 0xFFFF;
+        if (mouse && hit == 1) {
+            if (k->cls->cursor) input_state().cursor = k->cls->cursor;
+            return 0;
+        }
+        // HTLEFT to HTBOTTOMRIGHT: the arrows that say that the edge can be dragged
+        static const u32 kEdges[] = {32644, 32644, 32645, 32642, 32643, 32645, 32643, 32642};
+        const bool edge = mouse && hit >= 10 && hit <= 17 && edges_can_move(k->style());
+        input_state().cursor = system_cursor(edge ? kEdges[hit - 10] : 32512);
+        return edge;
     }
     case 0x7b:  // WM_CONTEXTMENU
         if (w->child()) return forward(c, w, msg, wp, lp);

@@ -40,7 +40,7 @@ private:
 class Stream {
 public:
     ~Stream() { close(); }
-    bool open(bool recording, const Format& format);
+    bool open(bool recording, const Format& format, bool loopback = false);
     void close();
     bool is_open() const { return device_ != INVALID_HANDLE_VALUE; }
     const Format& format() const { return format_; }
@@ -57,6 +57,7 @@ public:
     UINT64 written() const { return written_; }
     UINT64 played();                              // of these, how many the phone has taken
     UINT32 latency();                             // and how many of those are not heard yet
+    UINT32 cushion() { return status().cushion; }  // in the device's frames
 
     // Recording.
     UINT32 recorded();                            // frames there to be read

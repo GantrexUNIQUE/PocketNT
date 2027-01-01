@@ -19,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 #include "../boot.hpp"
 #include "../image.hpp"
@@ -28,6 +29,7 @@
 #include "blend.hpp"
 #include "draw.hpp"
 #include "dxgk.hpp"
+#include "gpu.hpp"
 #include "internal.hpp"
 #include "win32k.hpp"
 #include "window.hpp"
@@ -891,6 +893,13 @@ bool Channel::draw() {
         if (!w) continue;
         i32 cx = w->client().width(), cy = w->client().height();
         if (cx <= 0 || cy <= 0 || cx > 8192 || cy > 8192) continue;
+        if (sheet.size() < size_t(cx) * size_t(cy)) sheet.resize(size_t(cx) * size_t(cy));
+        Canvas cv{sheet.data(), cx, cy, display_clock()};
+        visual(cv, *root, {}, float(cx), float(cy), {0, 0, float(cx), float(cy)}, 1, 0);
+        moves |= cv.moves;
+        const auto [before, first] = shown.try_emplace(hwnd);
+        // Do not let an empty sibling channel (e.g. an unsupported backdrop effect) wipe another channel's overlay.
+        if (cv.all.empty() && w->over_by && w->over_by != id) continue;
         bool all = w->over_w != cx || w->over_h != cy || !w->over;
         if (all) {
             if (w->over) shm_free(reinterpret_cast<u64>(w->over));
@@ -899,11 +908,6 @@ bool Channel::draw() {
             w->over_h = cy;
         }
         w->top()->overlays = true;
-        if (sheet.size() < size_t(cx) * size_t(cy)) sheet.resize(size_t(cx) * size_t(cy));
-        Canvas cv{sheet.data(), cx, cy, display_clock()};
-        visual(cv, *root, {}, float(cx), float(cy), {0, 0, float(cx), float(cy)}, 1, 0);
-        moves |= cv.moves;
-        const auto [before, first] = shown.try_emplace(hwnd);
         cv.part = all || first || w->over_by != id ? Rect{0, 0, cx, cy} : difference(before->second, cv.all);
         w->over_by = id;
         // Drawn aside first: only what is different from before goes to the screen.
@@ -1209,6 +1213,14 @@ NTSYS(NtUserCreateDCompositionHwndTarget) {
 }
 NTSYS(NtUserDestroyDCompositionHwndTarget) { return 1; }
 
+// NtUserGetResizeDCompositionSynchronizationObject(hwnd, handle* out): return a signaled event handle so callers
+// coordinating DComp resize do not receive STATUS_NOT_IMPLEMENTED / an uninitialized handle.
+NTSYS(NtUserGetResizeDCompositionSynchronizationObject) {
+    if (!window(c.arg(0)) || !c.arg(1)) return 0;
+    put_word(c.arg(1), handles().insert(std::make_shared<Event>(true, true), 0x1F0003));
+    return 1;
+}
+
 // NtCreateCompositionInputSink({size, for whom...}*, handle* out): takes the input of what is composed in a window. Here the
 // window gets it anyway.
 NTSYS(NtCreateCompositionInputSink) {
@@ -1216,5 +1228,21 @@ NTSYS(NtCreateCompositionInputSink) {
     put_word(c.arg(1), handles().insert(std::make_shared<Generic>(pn::ObjType::Other), 0x1F0003));
     return st::SUCCESS;
 }
+
+// NtDCompositionSetChannelConnectionId(channel, ...): associates a composition channel with a connection id.
+NTSYS(NtDCompositionSetChannelConnectionId) {
+    return object_as<Channel>(c.arg(0)) ? st::SUCCESS : st::INVALID_HANDLE;
+}
+
+// NtQueryCompositionInputSinkLuid(sink, LUID* out, ...): returns the adapter LUID used for composition.
+NTSYS(NtQueryCompositionInputSinkLuid) {
+    if (!c.arg(1)) return st::INVALID_PARAMETER;
+    *gp<u32>(c.arg(1)) = gpu_enabled() ? gpu_luid_low() : 0x9A5E;
+    *gp<u32>(c.arg(1) + 4) = gpu_luid_high();
+    return st::SUCCESS;
+}
+
+// NtCompositionSetDropTarget(sink, ...): registers a drop target on a composition input sink.
+NTSYS(NtCompositionSetDropTarget) { return st::SUCCESS; }
 
 }  // namespace pn::win32k

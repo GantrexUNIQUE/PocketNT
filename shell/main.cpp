@@ -80,7 +80,9 @@ static void set_up_folders() {
 
 // run PATH [ARGUMENTS...]: opens a file that came from Android, as a double click would. The arguments go to the program
 // after PATH, apart: --rendering-driver opengl3, for one.
-static int run(const wchar_t *path, wchar_t **arguments, int count) {
+// run PATH [ARGUMENTS...]: opens a file that came from Android, as a double click would. The arguments go to the program
+// after PATH, apart: --rendering-driver opengl3, for one.
+static int run(const wchar_t *path, wchar_t **arguments = nullptr, int count = 0) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     SHELLEXECUTEINFOW info{};
     info.cbSize = sizeof info;

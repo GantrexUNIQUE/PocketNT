@@ -17,6 +17,7 @@
 #include <mutex>
 
 #include "../debug.hpp"
+#include "debug.hpp"
 #include "../boot.hpp"
 #include "../console.hpp"
 #include "../file.hpp"
@@ -279,7 +280,7 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
             PN_INFO("[file] device %s is not available", narrow(rp.device).c_str());
             return st::OBJECT_NAME_NOT_FOUND;
         }
-        f->nt_path = path;
+        if (f->dev != Device::Pipe || f->nt_path.empty()) f->nt_path = path;  // the end of a pipe has its name already
         f->options = options;
         put_word(handle_out, handles().insert(f, access, handle_attributes(attrs)));
         put_iosb(iosb, st::SUCCESS, opened);
@@ -321,7 +322,7 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
         info = FILE_CREATED;
         if (attributes & kKeptAttributes & ~FILE_ATTRIBUTE_ARCHIVE)
             set_attributes(rp.host, attributes | (options & FILE_DIRECTORY_FILE ? 0 : FILE_ATTRIBUTE_ARCHIVE));
-        if (u64 sd = gp<ObjectAttributes>(attrs)->SecurityDescriptor) set_file_security(rp.host, sd, 7);  // owner, group, DACL
+        if (u64 sd = gp<ObjectAttributes>(attrs)->SecurityDescriptor) set_file_security(rp.host, sd, 0x17);  // owner, group, DACL, label
         stat(rp.host.c_str(), &sb);
         journal(rp.host, kCreated);
     }
@@ -384,6 +385,10 @@ static std::shared_ptr<File> file_of(u64 h, NTSTATUS& s) { return ref_as<File>(h
 // what follows: the event, the APC, or a packet at the port the file is associated with.
 void complete_io(Call& c, u64 event, u64 iosb, NTSTATUS s, u64 info) {
     put_iosb(iosb, s, info);
+    // On Windows, synchronous NT_ERROR returns (including STATUS_END_OF_FILE) never
+    // signal the event or queue an APC / IOCP packet; callers treat them as completed
+    // immediately and may free the OVERLAPPED / TP_IO right away.
+    if (s >= 0xC0000000) return;
     std::shared_ptr<Event> ev;
     NTSTATUS es;
     if (event) ev = ref_as<Event>(event, ObjType::Event, es);
@@ -494,6 +499,7 @@ static NTSTATUS scattered(Call& c, bool write) {
     for (u64 p = c.arg(5); left; p += 8) {
         u32 n = std::min<u32>(left, 4096);
         parts.push_back({gp<void>(*gp<u64>(p)), n});
+        if (!write) about_to_write(*gp<u64>(p), n);
         left -= n;
     }
     int64_t at = *gp<int64_t>(c.arg(7));
@@ -553,6 +559,14 @@ NTSYS(NtCancelIoFileEx) {
 }
 
 // ---- information --------------------------------------------------------------------------
+
+// Programs compare what they learn of a file by its name with what they learn by a handle, to see that it is still the same one, and the
+// volume's number is part of both (Node.js' dev). So it is the same one everywhere.
+static u32 volume_serial(const std::string& host) {
+    const Volume* v = volume_of(host);
+    if (const auto disc = v && v->optical ? disc_info() : std::nullopt) return static_cast<u32>(disc->id >> 20);
+    return 0x504E5431 + (v && v->letter != u'C' ? v->number : 0);
+}
 
 static NTSTATUS fill_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written) {
     struct stat sb {};
@@ -685,7 +699,7 @@ static NTSTATUS fill_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written)
         case 55: return st::INVALID_PARAMETER;  // FileRemoteProtocolInformation: all files here are local
         case 59: {  // FileIdInformation
             if (!need(24)) return st::INFO_LENGTH_MISMATCH;
-            *gp<u64>(buf) = have ? sb.st_dev : 0;
+            *gp<u64>(buf) = have ? volume_serial(f->host_path) : 0;
             *gp<u64>(buf + 8) = have ? sb.st_ino : 0;
             *gp<u64>(buf + 16) = 0;
             return st::SUCCESS;
@@ -728,7 +742,7 @@ static NTSTATUS fill_file_info(File* f, u32 cls, u64 buf, u32 len, u32& written)
                 *gp<u32>(buf + 64) = static_cast<u32>(sb.st_nlink);
                 *gp<u32>(buf + 68) = 7;     // FILE_DEVICE_DISK
                 *gp<u32>(buf + 72) = 0x20;  // FILE_DEVICE_IS_MOUNTED
-                *gp<u64>(buf + 80) = sb.st_dev;
+                *gp<u64>(buf + 80) = volume_serial(f->host_path);
                 *gp<u64>(buf + 88) = sb.st_ino;
             }
             return st::SUCCESS;
@@ -1018,7 +1032,7 @@ NTSYS(NtQueryVolumeInformationFile) {
             n = 0x12 + static_cast<u32>(label.size() * 2);
             if (len < 0x12) return st::INFO_LENGTH_MISMATCH;
             std::memset(gp<void>(buf), 0, std::min(len, n));
-            *gp<u32>(buf + 8) = disc ? static_cast<u32>(disc->id >> 20) : 0x504E5431 + (v && v->letter != u'C' ? v->number : 0);  // VolumeSerialNumber
+            *gp<u32>(buf + 8) = volume_serial(f->host_path);
             *gp<u32>(buf + 12) = static_cast<u32>(label.size() * 2);
             u32 copy = std::min<u32>(label.size() * 2, len - 0x12);
             std::memcpy(gp<void>(buf + 0x12), label.data(), copy);
@@ -1306,6 +1320,7 @@ NTSYS(NtDeviceIoControlFile) {
     if (f->dev == Device::Random) {  // whatever is asked (IOCTL_KSEC_RNG and friends): random bytes
         u64 out = c.arg(8);
         u32 len = c.arg32(9);
+        about_to_write(out, len);
         for (u32 done = 0; done < len;) {
             ssize_t n = getrandom(gp<void>(out + done), len - done, 0);
             if (n <= 0) return st::UNSUCCESSFUL;
@@ -1367,6 +1382,7 @@ NTSYS(NtDeviceIoControlFile) {
         return s;
     }
     if (f->dev == Device::Pad) {
+        if (c.arg32(5) == kPadWait) return pad_wait(c, f, c.arg(8), c.arg32(9));
         u64 info = 0;
         s = pad_ioctl(*f, c.arg32(5), c.arg(6), c.arg32(7), c.arg(8), c.arg32(9), info);
         if (nt_success(s)) complete_io(c, c.arg(1), c.arg(4), s, info);
@@ -1730,6 +1746,12 @@ NTSYS(NtSetEaFile) { return 0xC00000BB; }
 
 // ---- sections -----------------------------------------------------------------------------
 
+// Without the replacement, keep the same decoder availability as the stock build.
+static bool decoder_image_allowed(std::u16string_view path, const std::string& host) {
+    if (host.ends_with("/pntvideo.dll") || host.ends_with("/pntvideo64.dll")) return true;
+    return !path.ends_with(u"\\SYSTEM32\\MSMPEG2VDEC.DLL");
+}
+
 static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u64 size_ptr, u32 prot,
                                u32 alloc_attrs, u64 file_handle) {
     std::shared_ptr<Section> sec;
@@ -1747,7 +1769,7 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
         sec->prot = prot;
         // Windows' H.264 decoder is code that Windows' licensing unlocks, which there is not here. It is as in the editions of
         // Windows without media: not there. Programs then take a decoder of their own, or say what they miss.
-        if (upcase(f->nt_path).ends_with(u"\\SYSTEM32\\MSMPEG2VDEC.DLL")) return st::DLL_NOT_FOUND;
+        if (!decoder_image_allowed(upcase(f->nt_path), f->host_path)) return st::DLL_NOT_FOUND;
         s = read_image_info(sec->fd, sec->img);
         if (!nt_success(s)) return st::INVALID_IMAGE_FORMAT;
         // For its resources alone it may be for any processor: SEC_IMAGE_NO_EXECUTE, or one that has no code, as many DLLs with a
@@ -1797,6 +1819,7 @@ static NTSTATUS create_section(Call& c, u64 handle_out, u32 access, u64 attrs, u
     NTSTATUS s = new_object_path(attrs, path);
     if (!nt_success(s)) return s;
     NTSTATUS result = st::SUCCESS;
+    sec->label = given_label(attrs);
     std::shared_ptr<Object> obj = sec;
     if (!path.empty()) PN_TRACE("    section %s", narrow(path).c_str());
     if (!path.empty()) {
@@ -1919,7 +1942,8 @@ static std::shared_ptr<Section> known_dll_section(const std::u16string& up) {
     }
     PN_INFO("[section] %s is Windows' own, not the one beside the program", narrow(name).c_str());
     NTSTATUS s;
-    return open_image_section(u"\\??\\" + directory + name, s);
+    auto sec = open_image_section(u"\\??\\" + directory + name, s);
+    return sec && decoder_image_allowed(upcase(sec->nt_path), sec->host_path) ? sec : nullptr;
 }
 
 NTSYS(NtOpenSection) {
@@ -1962,6 +1986,7 @@ NTSTATUS map_section(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bi
         if (g_ec && !g_translator && sec->nt_path.find(u"\\xtajit64") != std::u16string::npos)
             g_translator_end = base + sec->img.size_of_image, g_translator = base;
         debug_image_mapped(narrow(sec->nt_path), base);
+        debug_notify_module_load(sec->nt_path, base, sec->img.size_of_image, base + sec->img.entry_rva);
         {
             std::u16string up = upcase(sec->nt_path);
             const auto is = [&](std::u16string_view n) { return up.size() >= n.size() && up.compare(up.size() - n.size(), n.size(), n) == 0; };
@@ -2035,7 +2060,9 @@ static NTSTATUS unmap_view(u64 ph, u64 at, bool keep) {
         q.a[0] = at, q.a[1] = keep;
         return ke::call(other->host_pid, q, a) ? a.status : st::PROCESS_IS_TERMINATING;
     }
-    return AddressSpace::get().unmap_view(at, keep);
+    NTSTATUS s = AddressSpace::get().unmap_view(at, keep);
+    if (nt_success(s)) debug_notify_module_unload(at);
+    return s;
 }
 
 NTSYS(NtMapViewOfSection) {

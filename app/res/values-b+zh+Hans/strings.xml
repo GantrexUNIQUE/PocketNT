@@ -386,4 +386,12 @@
     <string name="driver_file">选择驱动文件…</string>
     <string name="driver_file_about">你已经使用的驱动：一个 .so 文件，或包含它的 .zip 文件</string>
     <string name="driver_file_failed">无法使用这个驱动文件：%1$s</string>
+    <string name="help_present">Vulkan 呈现模式：%1$s</string>
+    <string name="present_title">Vulkan 呈现模式</string>
+    <string name="present_all">所有模式</string>
+    <string name="present_all_about">Immediate、mailbox、FIFO、relaxed FIFO</string>
+    <string name="present_mailbox">Mailbox 和 FIFO</string>
+    <string name="present_mailbox_about">要求关闭垂直同步的程序改为等待屏幕，画面不撕裂</string>
+    <string name="present_fifo">仅 FIFO</string>
+    <string name="present_fifo_about">始终与屏幕同步：发热最少，延迟最大</string>
 </resources>

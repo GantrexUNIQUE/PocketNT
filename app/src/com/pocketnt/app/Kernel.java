@@ -280,6 +280,7 @@ final class Kernel {
             new File(root(), "Users/user/AppData/Local/PocketNT/pntgl.log").delete();
         }
         pb.environment().put("POCKETNT_VULKAN", "1");  // Vulkan programs on: direct present and the 0.5.5 fixes
+        pb.environment().put("POCKETNT_VK_PRESENT", PresentMode.setting(ctx));
         pb.environment().put("POCKETNT_SERVICES", Services.setting(ctx));
         pb.environment().put("POCKETNT_KEYBOARD_EXTRA", KeyboardLayouts.setting(ctx));
         pb.environment().put("POCKETNT_CTRL_SHIFT_LAYOUT", KeyboardLayouts.switchWithCtrlShift(ctx) ? "1" : "0");

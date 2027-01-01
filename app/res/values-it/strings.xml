@@ -456,4 +456,12 @@
     <string name="external_return_short">Telefono</string>
     <string name="external_touchpad_title">Modalità touchpad</string>
     <string name="external_touchpad_hint">1 dito: sposta · Tocco: clic · 2 dita: scorri / clic destro · Tieni premuto: trascina</string>
+    <string name="help_present">Modalità di presentazione Vulkan: %1$s</string>
+    <string name="present_title">Modalità di presentazione Vulkan</string>
+    <string name="present_all">Tutte le modalità</string>
+    <string name="present_all_about">Immediate, mailbox, FIFO, FIFO relaxed</string>
+    <string name="present_mailbox">Mailbox e FIFO</string>
+    <string name="present_mailbox_about">Un programma che chiede di non aspettare il vsync aspetta lo schermo, senza strappi</string>
+    <string name="present_fifo">Solo FIFO</string>
+    <string name="present_fifo_about">Sempre al passo con lo schermo: meno calore, più ritardo</string>
 </resources>

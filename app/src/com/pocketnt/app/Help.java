@@ -24,6 +24,8 @@ final class Help {
         does.add(() -> Report.show(a));
         names.add(a.getString(R.string.help_gl_driver, GlDriver.choiceName(a)));
         does.add(() -> GlDriver.choose(a));
+        names.add(a.getString(R.string.help_present, PresentMode.choiceName(a)));
+        does.add(() -> PresentMode.choose(a));
         if (Gpu.fits()) {
             boolean off = Gpu.unwanted(a);
             names.add(a.getString(off ? R.string.gpu_on : R.string.gpu_off));

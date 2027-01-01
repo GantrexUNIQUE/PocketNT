@@ -484,4 +484,12 @@
     <string name="test_x64">x64 (Prism)</string>
     <string name="test_x86">x86 (Prism)</string>
     <string name="test_missing">The speed test is not installed in this build.</string>
+    <string name="help_present">Vulkan present modes: %1$s</string>
+    <string name="present_title">Vulkan present modes</string>
+    <string name="present_all">All modes</string>
+    <string name="present_all_about">Immediate, mailbox, FIFO, relaxed FIFO</string>
+    <string name="present_mailbox">Mailbox and FIFO</string>
+    <string name="present_mailbox_about">A program that asks for no vsync waits for the screen instead of tearing</string>
+    <string name="present_fifo">FIFO only</string>
+    <string name="present_fifo_about">Always in step with the screen: the least heat, the most delay</string>
 </resources>

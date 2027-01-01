@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -932,7 +933,10 @@ VkResult VKAPI_CALL pnt_vkCreateShaderModule(VkInstance device, const VkShaderMo
     if (!c) return VK_ERROR_DEVICE_LOST;
     auto* dev = reinterpret_cast<DispatchableObject*>(device);
     pntvk::u64 handle = 0;
-    if (!c->create_shader_module(dev->remote_handle, pCreateInfo->pCode, static_cast<pntvk::u32>(pCreateInfo->codeSize), handle)) {
+    const size_t code_size = pCreateInfo->codeSize;
+    if (code_size > pntvk::kMaxShaderBytes ||
+        !c->create_shader_module(dev->remote_handle, pCreateInfo->pCode, static_cast<pntvk::u32>(code_size), handle)) {
+        trace_fmt("vkCreateShaderModule: %zu bytes refused", code_size);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     *pShaderModule = handle;
@@ -2734,14 +2738,35 @@ VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice pd
     return copy < kTotal ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
+// Which present modes the window of a program is allowed to ask for. The daemon shows a frame when the
+// GPU is done with it, so the mode changes nothing here; offering one only says the program may want it.
+// POCKETNT_VK_PRESENT takes some of them away from programs that stutter with them: all (default),
+// mailbox (mailbox and FIFO, no immediate), fifo (FIFO only).
+static uint32_t present_modes(uint32_t* out) {
+    static const char* const given = std::getenv("POCKETNT_VK_PRESENT");
+    const bool no_immediate = given && *given && std::strcmp(given, "all") != 0;
+    const bool fifo_alone = given && std::strcmp(given, "fifo") == 0;
+    uint32_t n = 0;
+    if (fifo_alone) {
+        out[n++] = 2;  // VK_PRESENT_MODE_FIFO_KHR
+        out[n++] = 3;  // VK_PRESENT_MODE_FIFO_RELAXED_KHR
+    } else if (no_immediate) {
+        out[n++] = 1;  // VK_PRESENT_MODE_MAILBOX_KHR
+        out[n++] = 2;  // VK_PRESENT_MODE_FIFO_KHR
+    } else {
+        out[n++] = 0;  // VK_PRESENT_MODE_IMMEDIATE_KHR
+        out[n++] = 1;  // VK_PRESENT_MODE_MAILBOX_KHR
+        out[n++] = 2;  // VK_PRESENT_MODE_FIFO_KHR
+        out[n++] = 3;  // VK_PRESENT_MODE_FIFO_RELAXED_KHR
+    }
+    return n;
+}
+
 VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice pd, uint64_t surface,
                                                                   uint32_t* pCount, uint32_t* pModes) {
     if (!pd || !surface || !pCount) return VK_ERROR_INITIALIZATION_FAILED;
-    static constexpr uint32_t kModes[] = {
-        2,  // VK_PRESENT_MODE_FIFO_KHR
-        0,  // VK_PRESENT_MODE_IMMEDIATE_KHR
-    };
-    constexpr uint32_t kTotal = sizeof(kModes) / sizeof(kModes[0]);
+    uint32_t kModes[4] = {};
+    const uint32_t kTotal = present_modes(kModes);
     if (!pModes) {
         *pCount = kTotal;
         return VK_SUCCESS;
@@ -2881,7 +2906,8 @@ VkResult VKAPI_CALL pnt_vkCreateSwapchainKHR(VkInstance device, const VkSwapchai
                                              const void*, uint64_t* pSwapchain) {
     if (!device || !ci || !pSwapchain || !ci->surface || !ci->imageExtent.width || !ci->imageExtent.height)
         return VK_ERROR_INITIALIZATION_FAILED;
-    trace_fmt("vkCreateSwapchainKHR %ux%u fmt=%u imgs=%u", ci->imageExtent.width, ci->imageExtent.height, ci->imageFormat, ci->minImageCount);
+    trace_fmt("vkCreateSwapchainKHR %ux%u fmt=%u imgs=%u present=%u", ci->imageExtent.width, ci->imageExtent.height,
+              ci->imageFormat, ci->minImageCount, ci->presentMode);
     pntvk::IcdClient* c = get_client();
     if (!c) return VK_ERROR_DEVICE_LOST;
     auto* dev = reinterpret_cast<DispatchableObject*>(device);

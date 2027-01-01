@@ -929,6 +929,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
             add_ext("VK_KHR_surface", 25);
             add_ext("VK_KHR_win32_surface", 6);
             add_ext("VK_KHR_get_physical_device_properties2", 2);
+            // Answered by pntvk.dll from the surface it makes up; the driver is never asked about it.
+            add_ext("VK_KHR_get_surface_capabilities2", 1);
             for (const auto& e : instance_exts) {
                 if (std::strstr(e.extensionName, "android") || std::strstr(e.extensionName, "ANDROID")) continue;
                 if (std::strcmp(e.extensionName, "VK_KHR_surface") == 0 ||

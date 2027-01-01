@@ -2752,6 +2752,97 @@ VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevi
     return copy < kTotal ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
+// VK_KHR_get_surface_capabilities2. The surface here is the window of the program on this computer, and what it
+// can do is made up rather than asked of the GPU, so the "2" forms answer from the same tables as the KHR ones.
+struct VkPhysicalDeviceSurfaceInfo2KHRAbi {
+    uint32_t sType;
+    const void* pNext;
+    uint64_t surface;
+};
+static_assert(sizeof(VkPhysicalDeviceSurfaceInfo2KHRAbi) == 24);
+
+struct VkSurfaceCapabilities2KHRAbi {
+    uint32_t sType;
+    void* pNext;
+    VkSurfaceCapabilitiesKHRAbi surfaceCapabilities;
+};
+static_assert(sizeof(VkSurfaceCapabilities2KHRAbi) == 72);
+
+struct VkSurfaceFormat2KHRAbi {
+    uint32_t sType;
+    void* pNext;
+    VkSurfaceFormatKHRAbi surfaceFormat;
+};
+static_assert(sizeof(VkSurfaceFormat2KHRAbi) == 24);
+
+constexpr uint32_t kSurfaceFormat2KHR = 1000119002u;
+constexpr uint32_t kSharedPresentSurfaceCapabilitiesKHR = 1000111000u;
+constexpr uint32_t kSurfaceProtectedCapabilitiesKHR = 1000239000u;
+
+struct VkSharedPresentSurfaceCapabilitiesKHRAbi {
+    uint32_t sType;
+    void* pNext;
+    VkFlags sharedPresentSupportedUsageFlags;
+};
+static_assert(sizeof(VkSharedPresentSurfaceCapabilitiesKHRAbi) == 24);
+
+struct VkSurfaceProtectedCapabilitiesKHRAbi {
+    uint32_t sType;
+    void* pNext;
+    uint32_t supportsProtected;
+};
+static_assert(sizeof(VkSurfaceProtectedCapabilitiesKHRAbi) == 24);
+
+struct ChainHeaderAbi {
+    uint32_t sType;
+    void* pNext;
+};
+
+VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice pd,
+                                                                  const VkPhysicalDeviceSurfaceInfo2KHRAbi* pSurfaceInfo,
+                                                                  VkSurfaceCapabilities2KHRAbi* pCaps) {
+    if (!pd || !pSurfaceInfo || !pCaps) return VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult r =
+        pnt_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, pSurfaceInfo->surface, &pCaps->surfaceCapabilities);
+    if (r != VK_SUCCESS) return r;
+    // The swapchain is offscreen, so neither a protected one nor a shared-present one is on offer.
+    for (auto* h = static_cast<ChainHeaderAbi*>(pCaps->pNext); h; h = static_cast<ChainHeaderAbi*>(h->pNext)) {
+        if (h->sType == kSurfaceProtectedCapabilitiesKHR) {
+            reinterpret_cast<VkSurfaceProtectedCapabilitiesKHRAbi*>(h)->supportsProtected = 0;
+        } else if (h->sType == kSharedPresentSurfaceCapabilitiesKHR) {
+            reinterpret_cast<VkSharedPresentSurfaceCapabilitiesKHRAbi*>(h)->sharedPresentSupportedUsageFlags = 0;
+        }
+    }
+    return VK_SUCCESS;
+}
+
+VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice pd,
+                                                              const VkPhysicalDeviceSurfaceInfo2KHRAbi* pSurfaceInfo,
+                                                              uint32_t* pCount, VkSurfaceFormat2KHRAbi* pFormats) {
+    if (!pd || !pSurfaceInfo || !pCount) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!pFormats) return pnt_vkGetPhysicalDeviceSurfaceFormatsKHR(pd, pSurfaceInfo->surface, pCount, nullptr);
+    VkSurfaceFormatKHRAbi plain[8];
+    uint32_t n = std::min<uint32_t>(*pCount, sizeof(plain) / sizeof(plain[0]));
+    const VkResult r = pnt_vkGetPhysicalDeviceSurfaceFormatsKHR(pd, pSurfaceInfo->surface, &n, plain);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE) return r;
+    for (uint32_t i = 0; i < n; ++i) {
+        pFormats[i].sType = kSurfaceFormat2KHR;
+        pFormats[i].pNext = nullptr;
+        pFormats[i].surfaceFormat = plain[i];
+    }
+    *pCount = n;
+    return r;
+}
+
+// VK_EXT_full_screen_exclusive asks the same question as the KHR call it replaces; there is no exclusive
+// fullscreen to be had on a phone, which is why that extension is not offered, but the entry point is here.
+VkResult VKAPI_CALL pnt_vkGetPhysicalDeviceSurfacePresentModes2EXT(VkPhysicalDevice pd,
+                                                                   const VkPhysicalDeviceSurfaceInfo2KHRAbi* pSurfaceInfo,
+                                                                   uint32_t* pCount, uint32_t* pModes) {
+    if (!pd || !pSurfaceInfo || !pCount) return VK_ERROR_INITIALIZATION_FAILED;
+    return pnt_vkGetPhysicalDeviceSurfacePresentModesKHR(pd, pSurfaceInfo->surface, pCount, pModes);
+}
+
 VkBool32 VKAPI_CALL pnt_vkGetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice pd, uint32_t) {
     return pd ? 1u : 0u;
 }
@@ -4381,6 +4472,12 @@ PFN_vkVoidFunction lookup_proc(const char* name) {
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSurfaceFormatsKHR);
     if (std::strcmp(name, "vkGetPhysicalDeviceSurfacePresentModesKHR") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSurfacePresentModesKHR);
+    if (std::strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilities2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSurfaceCapabilities2KHR);
+    if (std::strcmp(name, "vkGetPhysicalDeviceSurfaceFormats2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSurfaceFormats2KHR);
+    if (std::strcmp(name, "vkGetPhysicalDeviceSurfacePresentModes2EXT") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkGetPhysicalDeviceSurfacePresentModes2EXT);
     if (std::strcmp(name, "vkCreateWin32SurfaceKHR") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(pnt_vkCreateWin32SurfaceKHR);
     if (std::strcmp(name, "vkDestroySurfaceKHR") == 0)

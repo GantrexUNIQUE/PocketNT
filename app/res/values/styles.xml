@@ -1,16 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- The two splash screen items are in values-v31: those attributes are only from Android 12 on, and a theme on
+         a phone that has not got them resolves them to nothing, which Android reports as "Invalid ID 0x00000000."
+         every time an activity with this theme starts. -->
     <style name="Apps" parent="@android:style/Theme.DeviceDefault.DayNight">
         <item name="android:windowActionBar">false</item>
         <item name="android:windowNoTitle">true</item>
-        <item name="android:windowSplashScreenBackground">@color/start_icon</item>
-        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_start_panes</item>
     </style>
     <!-- Android's own start screen is only the colour that StartView goes on with. -->
     <style name="App" parent="Apps">
         <item name="android:windowFullscreen">true</item>
         <item name="android:windowContentOverlay">@null</item>
-        <item name="android:windowSplashScreenBackground">@color/start</item>
-        <item name="android:windowSplashScreenAnimatedIcon">@drawable/nothing</item>
     </style>
 </resources>

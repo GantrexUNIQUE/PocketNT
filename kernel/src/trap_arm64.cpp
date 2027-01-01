@@ -247,6 +247,8 @@ void dump_state(ucontext_t* uc, u64 addr) {
         // addresses are still on the stack, and the ones that point into a loaded file say who was where: a crash
         // inside msvcrt is only worth reading with the caller beside it.
         std::string calls;
+        u64 who[3] = {};
+        int found = 0;
         for (u64 i = 0, n = 0; i < 0x2000 && n < 20; i += 8) {
             if (!(i & 0x3FF) && !AddressSpace::get().readable(m.sp + i, 0x400)) break;
             const u64 v = *gp<u64>(m.sp + i) & mask;
@@ -261,8 +263,22 @@ void dump_state(ucontext_t* uc, u64 addr) {
             std::snprintf(one, sizeof one, " %llx+%llx%s%s", (unsigned long long)at.AllocationBase,
                           (unsigned long long)(v - at.AllocationBase), file.empty() ? "" : " ", file.c_str());
             calls += one, ++n;
+            if (found < 3) who[found++] = v;
         }
         logf("  calls:%s", calls.c_str());
+        // A few bytes of the code around each caller: with them the program's own function can be read here.
+        for (int k = 0; k < found; ++k) {
+            logf("  code around %llx:", (unsigned long long)who[k]);
+            for (u64 at = (who[k] - 64) & ~15ull; at < who[k] + 96; at += 32) {
+                if (!AddressSpace::get().readable(at, 32)) break;
+                const u8* b = gp<u8>(at);
+                char line[160];
+                int used = std::snprintf(line, sizeof line, "   %llx:", (unsigned long long)at);
+                for (int j = 0; j < 32 && used < int(sizeof line) - 4; ++j)
+                    used += std::snprintf(line + used, sizeof line - used, " %02x", b[j]);
+                logf("%s", line);
+            }
+        }
     }
     for (int r = 0; r < 31; r += 4)
         logf("  x%-2d %016llx %016llx %016llx %016llx", r, (unsigned long long)m.regs[r],

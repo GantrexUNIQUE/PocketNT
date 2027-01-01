@@ -27,3 +27,4 @@ build-apk/
 /PocketNT-all.zip
 /PocketNT-*.txt
 /driver/turnip/*.so
+.openhands/

@@ -275,7 +275,11 @@ final class Kernel {
             pb.environment().put("POCKETNT_LOGTIME", "1");
             pb.environment().put("POCKETNT_VERBOSE", "1");  // truncated log (log_details); opcode captured in process.cpp unhandled path
             pb.environment().put("POCKETNT_VK_LOG", "1");
-            if (Logging.glWanted(ctx)) pb.environment().put("POCKETNT_GL_LOG", "1");
+        }
+        // Its own switch: the details of the OpenGL log are asked for on their own, and used to need the log above as
+        // well, which made the choice look like it did nothing.
+        if (Logging.glWanted(ctx)) {
+            pb.environment().put("POCKETNT_GL_LOG", "1");
             // The OpenGL driver writes its own log in the Windows profile: a new session starts with an empty one.
             new File(root(), "Users/user/AppData/Local/PocketNT/pntgl.log").delete();
         }

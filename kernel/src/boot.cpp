@@ -594,6 +594,19 @@ static std::vector<std::u16string> default_environment() {
     for (auto& s : e) out.push_back(widen(s));
     registry_environment(out, u"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment");
     registry_environment(out, u"\\REGISTRY\\USER\\S-1-5-21-1385281523-3014575127-2380912836-1000\\Environment");
+    // The emulator's own switches go to the programs too: the OpenGL driver and the Vulkan one are libraries inside
+    // the program, and GetEnvironmentVariable is the only way they can hear what the app was set to.
+    for (char** e = environ; e && *e; ++e) {
+        const std::string var(*e);
+        if (var.rfind("POCKETNT_", 0) != 0) continue;
+        const size_t eq = var.find('=');
+        if (eq == std::string::npos) continue;
+        const std::u16string name = widen(var.substr(0, eq + 1));
+        auto same = std::find_if(out.begin(), out.end(),
+                                 [&](const std::u16string& v) { return v.size() >= name.size() && fold(v.substr(0, name.size())) == fold(name); });
+        if (same != out.end()) *same = widen(var);
+        else out.push_back(widen(var));
+    }
     for (auto& s : out)
         if (s == u"Path=") s = u"Path=C:\\Windows\\system32;C:\\Windows";
     return out;

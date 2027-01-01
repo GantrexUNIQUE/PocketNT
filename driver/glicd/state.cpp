@@ -333,6 +333,15 @@ PROC find(const char* name) {
         std::map<std::string, PROC> m;
         for (const Entry* e : {state_functions, object_functions, program_functions, draw_functions, texture_functions, framebuffer_functions, query_functions, old_functions})
             for (; e->name; ++e) m[e->name] = e->f;
+        // Two names that end at one address send a program's call to the wrong function, and nothing else would say so.
+        static const char* const apart[] = {"glGenBuffers", "glDeleteBuffers", "glBindBuffer", "glBufferData", "glBufferSubData",
+                                            "glGetBufferSubData", "glCopyBufferSubData", "glMapBuffer", "glMapBufferRange",
+                                            "glUnmapBuffer", "glFlushMappedBufferRange", "glGetBufferParameteriv", nullptr};
+        for (const char* const* a = apart; *a; ++a)
+            for (const char* const* b = a + 1; *b; ++b) {
+                auto x = m.find(*a), y = m.find(*b);
+                if (x != m.end() && y != m.end() && x->second == y->second) say("[pntgl] %s and %s are one function", *a, *b);
+            }
         return m;
     }();
     std::string s = name;

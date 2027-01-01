@@ -24,6 +24,7 @@ namespace gl {
 void say(const char* f, ...);
 void note(const char* f, ...);  // details, only with POCKETNT_GL_LOG=1
 void calls(const char* name);  // the last functions asked for, kept in memory for when one goes wrong
+const char* who(void* addr);   // "file.dll+1a2b" for an address, for when a program asks for something wrong
 void dump_calls();             // and written out then, so that a program that dies at once still tells the story
 
 template <typename T>

@@ -119,6 +119,24 @@ void say(const char* f, ...) {
 
 void calls(const char* name) { ring[ring_at++ & 31] = name; }
 
+// The file and the offset inside it that an address belongs to: a refusal that says who asked is worth ten that do not.
+const char* who(void* addr) {
+    static thread_local char out[300];
+    if (!addr) return "?";
+    MEMORY_BASIC_INFORMATION mi = {};
+    if (!VirtualQuery(addr, &mi, sizeof mi) || !mi.AllocationBase) return "?";
+    WCHAR path[MAX_PATH] = {};
+    if (!GetModuleFileNameW(static_cast<HMODULE>(mi.AllocationBase), path, MAX_PATH)) return "?";
+    const WCHAR* name = path;
+    for (const WCHAR* p = path; *p; ++p)
+        if (*p == L'\\' || *p == L'/') name = p + 1;
+    char narrow_name[MAX_PATH] = {};
+    WideCharToMultiByte(CP_UTF8, 0, name, -1, narrow_name, sizeof narrow_name, nullptr, nullptr);
+    snprintf(out, sizeof out, "%s+%llx", narrow_name,
+             (unsigned long long)(static_cast<char*>(addr) - static_cast<char*>(mi.AllocationBase)));
+    return out;
+}
+
 void dump_calls() {
     static int dumps = 0;
     if (dumps >= 8) return;  // a program that keeps going wrong says it once per kind of wrong

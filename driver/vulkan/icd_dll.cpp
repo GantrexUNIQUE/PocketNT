@@ -648,6 +648,14 @@ struct VkSemaphoreCreateInfoAbi {
     const void* pNext;
     VkFlags flags;
 };
+// {sType, pNext, flags, initialDataSize, pInitialData}: the last two are what the program saved last time.
+struct VkPipelineCacheCreateInfoAbi {
+    uint32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint64_t initialDataSize;
+    const void* pInitialData;
+};
 struct VkSemaphoreTypeCreateInfoAbi {
     uint32_t sType;
     const void* pNext;
@@ -3600,18 +3608,50 @@ VkResult VKAPI_CALL pnt_vkResetCommandBuffer(VkInstance cmd, VkFlags flags) {
     return c->reset_command_buffer(obj->owner_device, obj->remote_handle, flags) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
 }
 
-VkResult VKAPI_CALL pnt_vkCreatePipelineCache(VkInstance device, const void*, const void*, uint64_t* pCache) {
+// What a program hands back at the start is what it saved last time: the driver's own cache data, which is what
+// keeps it from compiling the same shaders again on every run.
+VkResult VKAPI_CALL pnt_vkCreatePipelineCache(VkInstance device, const void* ci, const void*, uint64_t* pCache) {
     if (!device || !pCache) return VK_ERROR_INITIALIZATION_FAILED;
-    std::lock_guard lk(g_wsi_mu);
-    *pCache = g_next_cache_id++;
+    pntvk::IcdClient* c = get_client();
+    if (!c) return VK_ERROR_DEVICE_LOST;
+    auto* dev = reinterpret_cast<DispatchableObject*>(device);
+    const auto* info = static_cast<const VkPipelineCacheCreateInfoAbi*>(ci);
+    const void* initial = info && info->initialDataSize ? info->pInitialData : nullptr;
+    const uint32_t initial_size =
+        initial && info->initialDataSize <= pntvk::kMaxPipelineCacheBytes ? static_cast<uint32_t>(info->initialDataSize) : 0;
+    const uint64_t id = g_next_cache_id++;
+    if (!c->create_pipeline_cache(dev->remote_handle, initial, initial_size, id)) return VK_ERROR_INITIALIZATION_FAILED;
+    *pCache = id;
     return VK_SUCCESS;
 }
 
-void VKAPI_CALL pnt_vkDestroyPipelineCache(VkInstance, uint64_t, const void*) {}
+void VKAPI_CALL pnt_vkDestroyPipelineCache(VkInstance device, uint64_t cache, const void*) {
+    if (!device || !cache) return;
+    if (pntvk::IcdClient* c = get_client())
+        c->destroy_pipeline_cache(reinterpret_cast<DispatchableObject*>(device)->remote_handle, cache);
+}
 
-VkResult VKAPI_CALL pnt_vkGetPipelineCacheData(VkInstance, uint64_t, size_t* pDataSize, void*) {
-    if (pDataSize) *pDataSize = 0;
-    return VK_SUCCESS;
+VkResult VKAPI_CALL pnt_vkGetPipelineCacheData(VkInstance device, uint64_t cache, size_t* pDataSize, void* pData) {
+    if (!device || !cache || !pDataSize) return VK_ERROR_INITIALIZATION_FAILED;
+    pntvk::IcdClient* c = get_client();
+    if (!c) return VK_ERROR_DEVICE_LOST;
+    const uint64_t dev = reinterpret_cast<DispatchableObject*>(device)->remote_handle;
+    pntvk::u64 size = 0;
+    if (!c->pipeline_cache_size(dev, cache, size)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!pData) {
+        *pDataSize = static_cast<size_t>(size);
+        return VK_SUCCESS;
+    }
+    const size_t want = *pDataSize < size ? *pDataSize : static_cast<size_t>(size);
+    auto* out = static_cast<uint8_t*>(pData);
+    size_t done = 0;
+    while (done < want) {
+        const uint32_t piece = static_cast<uint32_t>(std::min<size_t>(pntvk::kMaxQueryBytes, want - done));
+        if (!c->read_pipeline_cache(dev, cache, done, out + done, piece)) return VK_ERROR_INITIALIZATION_FAILED;
+        done += piece;
+    }
+    *pDataSize = want;
+    return want < size ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 VkResult VKAPI_CALL pnt_vkMergePipelineCaches(VkInstance, uint64_t, uint32_t, const uint64_t*) {

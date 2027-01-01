@@ -44,6 +44,11 @@ public:
 
     // Real Vulkan resource lifecycle helpers forwarded to the pntvk daemon.
     bool create_shader_module(u64 device, const void* code, u32 code_size, u64& out_handle);
+    // The pipeline cache the program keeps in a file: sent in pieces, read back in pieces.
+    bool create_pipeline_cache(u64 device, const void* initial, u32 initial_size, u64 cache);
+    bool pipeline_cache_size(u64 device, u64 cache, u64& out_size);
+    bool read_pipeline_cache(u64 device, u64 cache, u64 offset, void* out_data, u32 size);
+    bool destroy_pipeline_cache(u64 device, u64 cache);
     bool destroy_shader_module(u64 device, u64 handle);
     bool create_buffer(u64 device, u64 size, u32 usage, u32 sharing_mode, u64& out_handle);
     bool destroy_buffer(u64 device, u64 handle);

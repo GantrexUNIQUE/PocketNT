@@ -577,6 +577,13 @@ static void watch_notify(Window* w, u32 msg, u64 lp) {
 static u64 send_message_in(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms, bool* ok, bool unless_hung);
 
 u64 send_message(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms, bool* ok, bool unless_hung) {
+    // Windows keeps as many messages inside each other as a 64-bit stack has room for; this is the room, and a
+    // program that goes round in a circle stops here instead of running the stack out.
+    if (t_nesting.depth >= 64) {
+        static std::atomic<u32> told{0};
+        if (told.fetch_add(1) < 8) PN_INFO("[win32k] message %x refused: 64 messages are already inside each other", msg);
+        return 0;
+    }
     t_nesting.push(msg);
     const u64 r = send_message_in(c, w, msg, wp, lp, timeout_ms, ok, unless_hung);
     t_nesting.pop();

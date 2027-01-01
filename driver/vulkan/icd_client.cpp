@@ -177,6 +177,56 @@ bool IcdClient::create_shader_module(u64 device, const void* code, u32 code_size
     return false;
 }
 
+bool IcdClient::create_pipeline_cache(u64 device, const void* initial, u32 initial_size, u64 cache) {
+    if (!device || !cache) return false;
+    if (!initial || !initial_size) {
+        CreatePipelineCacheReq req{device, cache, 0, 0, 0, 1};
+        u64 ok = 0;
+        u32 written = 0;
+        return query(Op::CreatePipelineCache, &req, sizeof(req), &ok, sizeof(ok), &written) && written == sizeof(ok);
+    }
+    if (initial_size > kMaxPipelineCacheBytes) return false;
+    const auto* bytes = static_cast<const u8*>(initial);
+    for (u32 offset = 0; offset < initial_size; offset += kPipelineCachePieceBytes) {
+        const u32 piece =
+            initial_size - offset < kPipelineCachePieceBytes ? initial_size - offset : kPipelineCachePieceBytes;
+        CreatePipelineCacheReq req{device, cache, offset, piece, initial_size,
+                                   offset + piece >= initial_size ? 1u : 0u};
+        std::vector<u8> buf(sizeof(req) + piece);
+        std::memcpy(buf.data(), &req, sizeof(req));
+        std::memcpy(buf.data() + sizeof(req), bytes + offset, piece);
+        u64 ok = 0;
+        u32 written = 0;
+        if (!query(Op::CreatePipelineCache, buf.data(), static_cast<u32>(buf.size()), &ok, sizeof(ok), &written) ||
+            written != sizeof(ok))
+            return false;
+    }
+    return true;
+}
+
+bool IcdClient::pipeline_cache_size(u64 device, u64 cache, u64& out_size) {
+    out_size = 0;
+    if (!device || !cache) return false;
+    PipelineCacheIoReq req{device, cache, 0, 0, 0};
+    u64 size = 0;
+    u32 written = 0;
+    return query(Op::ReadPipelineCache, &req, sizeof(req), &size, sizeof(size), &written) && written == sizeof(size) &&
+           (out_size = size, true);
+}
+
+bool IcdClient::read_pipeline_cache(u64 device, u64 cache, u64 offset, void* out_data, u32 size) {
+    if (!device || !cache || !out_data || !size || size > kMaxQueryBytes) return false;
+    PipelineCacheIoReq req{device, cache, offset, size, 0};
+    u32 written = 0;
+    return query(Op::ReadPipelineCache, &req, sizeof(req), out_data, size, &written) && written == size;
+}
+
+bool IcdClient::destroy_pipeline_cache(u64 device, u64 cache) {
+    if (!device || !cache) return false;
+    DestroyResourceReq req{device, cache};
+    return query(Op::DestroyPipelineCache, &req, sizeof(req), nullptr, 0, nullptr);
+}
+
 bool IcdClient::destroy_shader_module(u64 device, u64 handle) {
     if (!device || !handle) return false;
     DestroyResourceReq req{device, handle};

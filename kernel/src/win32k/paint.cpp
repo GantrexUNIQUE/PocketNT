@@ -139,12 +139,21 @@ void update_now(Call& c, Window* w) {
 // window is shown, moved or sized; dialogs that take WM_PAINT themselves rely on it.
 void erase_now(Call& c, Window* w) {
     if (!w || w->dead || !w->visible()) return;
-    if (w->erase && w->tid == w32(c).tid && really_visible(w)) {
+    if (w->erase && !w->erasing && w->tid == w32(c).tid && really_visible(w)) {
         Rect u = intersect(w->update, w->client());
         if (!u.empty()) {
             repaint_children(w, u);
             u64 hdc = window_dc(w, false, &u);
-            if (send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0)) w->erase = false, w->cleared = true;
+            // The flag goes before the message, not after: a program that pumps messages inside it gets a WM_PAINT
+            // back here, and that would send this same message again, down the stack until there is no room left.
+            w->erase = false;
+            w->erasing = true;
+            const bool erased = send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0) != 0;
+            w->erasing = false;
+            if (!w->dead) {
+                w->erase = !erased;  // it did not clear its ground: it is asked again the next time
+                if (erased) w->cleared = true;
+            }
             release_dc(hdc);
             if (w->dead) return;
         }

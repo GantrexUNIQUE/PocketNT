@@ -206,6 +206,7 @@ struct SwapchainState {
     u32 present_mem_size = 0;
     bool present_pending = false;
     bool direct = false;       // images are Android buffers shown straight on the app's view
+    bool mailbox = false;      // the frame is shown as soon as it is drawn, without waiting for the GPU
     u32 present_mode = 2;      // what the program asked for; a frame is shown when the GPU is done with it
     u64 hwnd = 0;
     std::vector<void*> ahbs;   // the AHardwareBuffer of each image (direct present)
@@ -391,6 +392,23 @@ struct VulkanDaemon final : ControlHandler, Backend {
     };
     std::unordered_map<u64, ShaderUpload> shader_uploads;
     u64 next_upload_seq = 1;
+    // The pipeline cache the program keeps in a file: it comes back in pieces at the start, and is read back in
+    // pieces when the program saves it. One entry for each cache the program made.
+    struct PipelineCacheState {
+        u64 device = 0;
+        VkDevice vk = VK_NULL_HANDLE;
+        VkPipelineCache cache = VK_NULL_HANDLE;
+        std::vector<u8> bytes;  // what the driver has in it, fetched the first time it is asked for
+        bool read = false;
+    };
+    std::unordered_map<u64, PipelineCacheState> pipeline_caches;
+    struct CacheUpload {
+        u64 device = 0;
+        u64 seq = 0;
+        std::vector<u8> bytes;
+        u32 filled = 0;
+    };
+    std::unordered_map<u64, CacheUpload> cache_uploads;
     std::unordered_map<u32, std::shared_ptr<SwapchainState>> present_maps;
     std::unordered_map<u32, std::shared_ptr<MemoryState>> exported_maps;
     u32 next_mem_id = 1;
@@ -1442,6 +1460,17 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 for (auto it = shader_uploads.begin(); it != shader_uploads.end();) {
                     it = it->second.device == dh ? shader_uploads.erase(it) : std::next(it);
                 }
+                for (auto it = cache_uploads.begin(); it != cache_uploads.end();) {
+                    it = it->second.device == dh ? cache_uploads.erase(it) : std::next(it);
+                }
+                for (auto it = pipeline_caches.begin(); it != pipeline_caches.end();) {
+                    if (it->second.device != dh) {
+                        ++it;
+                        continue;
+                    }
+                    if (it->second.cache != VK_NULL_HANDLE) vkDestroyPipelineCache(it->second.vk, it->second.cache, nullptr);
+                    it = pipeline_caches.erase(it);
+                }
                 vkDestroyDevice(st->device, nullptr);
             }
             return 0;
@@ -1465,6 +1494,113 @@ struct VulkanDaemon final : ControlHandler, Backend {
             (void)run_triangle_test(pd->device, &res);
             out.resize(sizeof(res));
             std::memcpy(out.data(), &res, sizeof(res));
+            return 0;
+        }
+        case Op::CreatePipelineCache: {
+            if (in_size < sizeof(CreatePipelineCacheReq)) return -1;
+            CreatePipelineCacheReq req{};
+            std::memcpy(&req, in, sizeof(req));
+            auto dev = devices.get(req.device);
+            if (!dev || !req.cache || req.size > in_size - sizeof(req)) return -1;
+            std::vector<u8> initial;
+            if (req.total) {
+                if (req.total > kMaxPipelineCacheBytes || req.offset > req.total || req.size > req.total - req.offset)
+                    return -1;
+                auto it = cache_uploads.find(req.cache);
+                if (it == cache_uploads.end()) {
+                    if (cache_uploads.size() >= 8) {  // the oldest is one somebody began and never finished
+                        auto oldest = cache_uploads.begin();
+                        for (auto other = cache_uploads.begin(); other != cache_uploads.end(); ++other)
+                            if (other->second.seq < oldest->second.seq) oldest = other;
+                        cache_uploads.erase(oldest);
+                    }
+                    it = cache_uploads.emplace(req.cache, CacheUpload{}).first;
+                    it->second.device = req.device;
+                    it->second.seq = next_upload_seq++;
+                    it->second.bytes.resize(req.total);
+                }
+                CacheUpload& up = it->second;
+                if (up.device != req.device || up.bytes.size() != req.total) {
+                    cache_uploads.erase(it);
+                    return -1;
+                }
+                std::memcpy(up.bytes.data() + req.offset, in + sizeof(req), req.size);
+                up.filled += req.size;
+                if (!req.last) return 0;
+                const bool whole = up.filled == req.total;
+                initial = std::move(up.bytes);
+                cache_uploads.erase(it);
+                if (!whole) return -1;
+            }
+            VkPipelineCacheCreateInfo pci{};
+            pci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+            pci.initialDataSize = initial.size();
+            pci.pInitialData = initial.empty() ? nullptr : initial.data();
+            VkPipelineCache cache = VK_NULL_HANDLE;
+            VkResult r = vkCreatePipelineCache(dev->device, &pci, nullptr, &cache);
+            if (r != VK_SUCCESS && !initial.empty()) {
+                // What the program saved came from another driver or another version of it: start empty rather
+                // than refuse the cache, which the program would take for a broken device.
+                pci.initialDataSize = 0;
+                pci.pInitialData = nullptr;
+                r = vkCreatePipelineCache(dev->device, &pci, nullptr, &cache);
+            }
+            if (r != VK_SUCCESS || cache == VK_NULL_HANDLE) return -1;
+            auto& st = pipeline_caches[req.cache];
+            st = PipelineCacheState{};
+            st.device = req.device;
+            st.vk = dev->device;
+            st.cache = cache;
+            u64 ok = 1;
+            out.resize(sizeof(ok));
+            std::memcpy(out.data(), &ok, sizeof(ok));
+            return 0;
+        }
+        case Op::ReadPipelineCache: {
+            if (in_size < sizeof(PipelineCacheIoReq)) return -1;
+            PipelineCacheIoReq req{};
+            std::memcpy(&req, in, sizeof(req));
+            auto it = pipeline_caches.find(req.cache);
+            if (it == pipeline_caches.end() || it->second.device != req.device) return -1;
+            PipelineCacheState& st = it->second;
+            // The size is asked again every time the program saves, and the driver's cache has grown since the
+            // last save: the data is taken again with it, and the pieces that follow are served from it.
+            const bool ask_size = !req.size;
+            if (ask_size || !st.read) {
+                st.read = true;
+                st.bytes.clear();
+                size_t size = 0;
+                if (vkGetPipelineCacheData(st.vk, st.cache, &size, nullptr) == VK_SUCCESS && size &&
+                    size <= kMaxPipelineCacheBytes) {
+                    st.bytes.resize(size);
+                    if (vkGetPipelineCacheData(st.vk, st.cache, &size, st.bytes.data()) == VK_SUCCESS)
+                        st.bytes.resize(size);
+                    else
+                        st.bytes.clear();
+                }
+            }
+            if (ask_size) {
+                const u64 size = st.bytes.size();
+                out.resize(sizeof(size));
+                std::memcpy(out.data(), &size, sizeof(size));
+                return 0;
+            }
+            if (req.size > kMaxQueryBytes || req.offset > st.bytes.size() || req.size > st.bytes.size() - req.offset)
+                return -1;
+            out.assign(st.bytes.begin() + static_cast<ptrdiff_t>(req.offset),
+                       st.bytes.begin() + static_cast<ptrdiff_t>(req.offset + req.size));
+            return 0;
+        }
+        case Op::DestroyPipelineCache: {
+            if (in_size < sizeof(DestroyResourceReq)) return -1;
+            DestroyResourceReq req{};
+            std::memcpy(&req, in, sizeof(req));
+            auto it = pipeline_caches.find(req.handle);
+            if (it != pipeline_caches.end() && it->second.device == req.device) {
+                if (it->second.cache != VK_NULL_HANDLE) vkDestroyPipelineCache(it->second.vk, it->second.cache, nullptr);
+                pipeline_caches.erase(it);
+            }
+            cache_uploads.erase(req.handle);
             return 0;
         }
         case Op::CreateShaderModule: {
@@ -2707,6 +2843,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
 #if defined(__ANDROID__)
                 const u32 count = static_cast<u32>(sw->image_handles.size());
                 DirectReply dr{};
+                // When the app has not let go of any buffer the slot stays the one this frame would have used:
+                // an index the swap chain does not have would be worse than drawing over a picture still shown.
                 if (direct_send(DirectOp::Acquire, sw->hwnd, count, idx, 0, 0, dr) && dr.ok && dr.value < count) idx = dr.value;
 #endif
             }
@@ -2728,20 +2866,30 @@ struct VulkanDaemon final : ControlHandler, Backend {
             if (sw->direct) {
 #if defined(__ANDROID__)
                 if (req.reserved != 1u) {
-                    // Let the drawing finish first (the queue's order), then show the Android buffer.
+                    // The drawing of this frame is already on the queue, so an empty submission that waits for
+                    // what came before it is done when the frame is. Waiting for that, and not for the whole
+                    // queue, keeps the program from being held up by frames it has already drawn ahead.
+                    VkFence done = sw->present_fence;
+                    bool submitted = false;
                     if (req.wait_semaphore) {
                         auto ss = semaphores.get(req.wait_semaphore);
                         if (ss && ss->owner_device == req.device) {
+                            if (done != VK_NULL_HANDLE) vkResetFences(dev->device, 1, &done);
                             VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
                             VkSubmitInfo si{};
                             si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
                             si.waitSemaphoreCount = 1;
                             si.pWaitSemaphores = &ss->semaphore;
                             si.pWaitDstStageMask = &stage;
-                            (void)vkQueueSubmit(dev->queue, 1, &si, VK_NULL_HANDLE);
+                            if (vkQueueSubmit(dev->queue, 1, &si, done) == VK_SUCCESS) submitted = done != VK_NULL_HANDLE;
                         }
                     }
-                    (void)vkQueueWaitIdle(dev->queue);
+                    if (!sw->mailbox) {
+                        if (submitted)
+                            (void)vkWaitForFences(dev->device, 1, &done, VK_TRUE, 1'000'000'000ull);
+                        else
+                            (void)vkQueueWaitIdle(dev->queue);
+                    }
                     DirectReply dr{};
                     if (direct_send(DirectOp::Present, sw->hwnd, req.image_index, 0, 0, 0, dr) && dr.ok) {
                         static int shown = 0;
@@ -3118,6 +3266,17 @@ struct VulkanDaemon final : ControlHandler, Backend {
 #if defined(__ANDROID__)
                 for (AHardwareBuffer* b : ahbs) sw->ahbs.push_back(b);
 #endif
+                // Mailbox is the mode that never makes the program wait: the frame goes to the app the moment the
+                // program has finished drawing it, and the app shows whatever it has when it gets to it. It is
+                // taken from the program when it asks for it, and from POCKETNT_VK_PRESENT when the app is set to
+                // offer only that one (Godot asks for IMMEDIATE whatever it is offered).
+                const char* offered = std::getenv("POCKETNT_VK_PRESENT");
+                sw->mailbox = req.present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
+                              (offered && std::strcmp(offered, "mailbox") == 0);
+                VkFenceCreateInfo fci{};
+                fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+                if (vkCreateFence(dev->device, &fci, nullptr, &sw->present_fence) != VK_SUCCESS)
+                    sw->present_fence = VK_NULL_HANDLE;
                 const u64 h = swapchains.insert(sw);
                 if (!h) {
                     cleanup_partial();

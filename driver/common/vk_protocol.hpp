@@ -27,6 +27,10 @@ constexpr u32 kMaxQueryBytes = 64u << 10;
 // module may be. A Forward+ renderer's scene shader is a few hundred kilobytes of it.
 constexpr u32 kMaxShaderBytes = 8u << 20;
 constexpr u32 kShaderPieceBytes = 32u << 10;
+// A pipeline cache is sent and read back in the same pieces. Godot's is a few megabytes once it has compiled the
+// game's shaders.
+constexpr u32 kMaxPipelineCacheBytes = 32u << 20;
+constexpr u32 kPipelineCachePieceBytes = 32u << 10;
 constexpr u64 kMaxMemoryMapBytes = 4ull << 30;
 constexpr u32 kEscapeMagic = 0x4B564E50;  // "PNVK"
 
@@ -255,6 +259,11 @@ enum class Op : u32 {
     CmdSetDynamicState = 132,
     ExportMemoryMap = 133,
     SyncMappedMemory = 134,
+    // The pipeline cache: Godot and other engines save it to a file and hand it back at the next start, which is
+    // where most of the shader compiling goes. It travels in pieces like a shader module, and is read back in pieces.
+    CreatePipelineCache = 135,
+    ReadPipelineCache = 136,
+    DestroyPipelineCache = 137,
 };
 
 // Common header for every ring command; `size` includes this header and must be a multiple of 8.
@@ -636,6 +645,28 @@ struct CmdCopyImageToBufferReq {
     u32 reserved;
 };
 static_assert(sizeof(CmdCopyImageToBufferReq) == 96);
+
+// One piece of a pipeline cache, with `size` bytes of it right after this struct. `total` is 0 when the program
+// starts with an empty cache, and `last` marks the piece that completes it.
+struct CreatePipelineCacheReq {
+    u64 device;
+    u64 cache;  // the sender's name for this cache, the same in every piece
+    u32 offset;
+    u32 size;
+    u32 total;
+    u32 last;
+};
+static_assert(sizeof(CreatePipelineCacheReq) == 32);
+
+// `size` 0 asks how large the cache is, and the answer is one u64; otherwise the daemon answers with those bytes.
+struct PipelineCacheIoReq {
+    u64 device;
+    u64 cache;
+    u64 offset;
+    u32 size;
+    u32 reserved;
+};
+static_assert(sizeof(PipelineCacheIoReq) == 32);
 
 struct MemoryIoReq {
     u64 device;
@@ -1073,6 +1104,9 @@ inline constexpr u32 min_command_size(Op op) {
     case Op::CreateImage: return sizeof(CreateImageCmd);
     case Op::Present: return sizeof(PresentCmd);
     case Op::CreateShaderModule: return sizeof(CreateShaderModuleCmd);
+    case Op::CreatePipelineCache: return sizeof(CreatePipelineCacheReq);
+    case Op::ReadPipelineCache: return sizeof(PipelineCacheIoReq);
+    case Op::DestroyPipelineCache: return sizeof(HandleCmd);
     case Op::CreateCommandPool: return sizeof(CreateCommandPoolCmd);
     case Op::QueueSubmit: return sizeof(QueueSubmitCmd);
     case Op::CreateWin32Surface: return sizeof(CreateWin32SurfaceCmd);

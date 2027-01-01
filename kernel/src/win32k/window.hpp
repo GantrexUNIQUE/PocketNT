@@ -129,6 +129,7 @@ struct Window {
     u64 paint_by = 0;
     bool paints_late = false;  // it had not, the last time
     bool painting = false;     // between BeginPaint and EndPaint
+    bool erasing = false;      // a WM_ERASEBKGND is on its way: a program that pumps messages in it would send another
 
     template <typename T>
     T& f(u64 off) const { return *gp<T>(pwnd + off); }

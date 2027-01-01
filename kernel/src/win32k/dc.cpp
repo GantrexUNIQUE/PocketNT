@@ -474,8 +474,10 @@ NTSYS(NtUserBeginPaint) {
     repaint_children(w, upd);
     erase_siblings(w, upd);
     u64 hdc = window_dc(w, false, &upd);
-    if (erase) {
+    if (erase && !w->erasing) {
+        w->erasing = true;
         erase = send_message(c, w, 0x14 /*WM_ERASEBKGND*/, hdc, 0) == 0;
+        w->erasing = false;
         if (w->dead) return 0;
     }
     if (ps) {

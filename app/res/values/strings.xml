@@ -489,7 +489,7 @@
     <string name="present_all">All modes</string>
     <string name="present_all_about">Immediate, mailbox, FIFO, relaxed FIFO</string>
     <string name="present_mailbox">Mailbox and FIFO</string>
-    <string name="present_mailbox_about">A program that asks for no vsync waits for the screen instead of tearing</string>
+    <string name="present_mailbox_about">The program does not wait for the GPU: the frame reaches the screen as soon as it is drawn, and it may tear</string>
     <string name="present_fifo">FIFO only</string>
     <string name="present_fifo_about">Always in step with the screen: the least heat, the most delay</string>
 </resources>

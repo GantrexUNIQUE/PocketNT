@@ -224,6 +224,8 @@ pntvk::i32 invoke_escape(pntvk::Escape& e) {
 // One line for the kernel log, visible in the phone's log (no Windows debug output needed).
 void trace_raw(const char* text) {
     if (!text || !text[0]) return;
+    char line[220];
+    std::snprintf(line, sizeof line, "[vk-icd] %s", text);
     if (!g_escape_fn) {
         HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
         if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
@@ -233,8 +235,8 @@ void trace_raw(const char* text) {
     pntvk::Escape e{};
     e.magic = pntvk::Escape::kMagic;
     e.op = pntvk::Escape::Trace;
-    e.a = static_cast<pntvk::u32>(std::strlen(text));
-    e.p = static_cast<pntvk::u64>(reinterpret_cast<uintptr_t>(text));
+    e.a = static_cast<pntvk::u32>(std::strlen(line));
+    e.p = static_cast<pntvk::u64>(reinterpret_cast<uintptr_t>(line));
     KmtEscape k{gpu::kGpuAdapter, 0, 0, 0, &e, sizeof(e), 0};
     (void)g_escape_fn(&k);
 }

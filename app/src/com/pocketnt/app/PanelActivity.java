@@ -454,6 +454,21 @@ abstract class PanelActivity extends Activity implements Link.Listener {
         return Math.max(240, Math.min(4096, displayValue(PREF_RES_H, 720)));
     }
 
+    /** A size the user typed, with its long side along the screen's: a desktop turns with the phone. */
+    static int[] turned(int w, int h, boolean upright) {
+        if ((h > w) != upright) {
+            int t = w;
+            w = h;
+            h = t;
+        }
+        return new int[] {w, h};
+    }
+
+    /** The size the user typed, as the desktop gets it in this orientation. */
+    protected int[] customRes() {
+        return turned(savedCustomResW(), savedCustomResH(), portrait());
+    }
+
     /** How large Windows shows things: on a phone's screen about twice as large as on a monitor, so that they can be touched. */
     protected float scale() {
         if ((getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_DESK) return 1;
@@ -481,7 +496,8 @@ abstract class PanelActivity extends Activity implements Link.Listener {
         if (res == 0) {
             int pw = (panel != null && panel.getWidth() > 0) ? panel.getWidth() : getResources().getDisplayMetrics().widthPixels;
             int ph = (panel != null && panel.getHeight() > 0) ? panel.getHeight() : getResources().getDisplayMetrics().heightPixels;
-            float ratio = Math.min(1f, Math.min(savedCustomResW() / (float) Math.max(1, pw), savedCustomResH() / (float) Math.max(1, ph)));
+            int[] custom = customRes();
+            float ratio = Math.min(1f, Math.min(custom[0] / (float) Math.max(1, pw), custom[1] / (float) Math.max(1, ph)));
             return Math.max(96, Math.min(480, Math.round(baseDpi * ratio)));
         }
         if (res < 100) return Math.max(96, Math.min(480, Math.round(baseDpi * res / 100f)));

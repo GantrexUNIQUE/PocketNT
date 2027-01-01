@@ -461,7 +461,7 @@
     <string name="present_all">Tutte le modalità</string>
     <string name="present_all_about">Immediate, mailbox, FIFO, FIFO relaxed</string>
     <string name="present_mailbox">Mailbox e FIFO</string>
-    <string name="present_mailbox_about">Un programma che chiede di non aspettare il vsync aspetta lo schermo, senza strappi</string>
+    <string name="present_mailbox_about">Il programma non aspetta che la GPU abbia finito: il frame va allo schermo appena è disegnato, e può strappare</string>
     <string name="present_fifo">Solo FIFO</string>
     <string name="present_fifo_about">Sempre al passo con lo schermo: meno calore, più ritardo</string>
 </resources>

@@ -284,16 +284,18 @@ void vulkan_shutdown() {
     g_vk_ring_at = 0;
 }
 
-NTSTATUS vulkan_escape(Escape& e) {
-    if (e.op == Escape::Trace) {  // a line from the Windows ICD, for the log
-        const u32 n = e.a < 240 ? e.a : 240;
-        if (e.p && n && AddressSpace::get().readable(e.p, n)) {
-            std::string s(gp<const char>(e.p), n);
-            for (char& ch : s) if (ch == '\n' || ch == '\r' || ch == '\0') ch = ' ';
-            logf("[vk-icd] %s", s.c_str());
-        }
-        return st::SUCCESS;
+NTSTATUS driver_trace(Escape& e) {  // a line from a Windows driver, for the log
+    const u32 n = e.a < 240 ? e.a : 240;
+    if (e.p && n && AddressSpace::get().readable(e.p, n)) {
+        std::string s(gp<const char>(e.p), n);
+        for (char& ch : s) if (ch == '\n' || ch == '\r' || ch == '\0') ch = ' ';
+        logf("%s", s.c_str());
     }
+    return st::SUCCESS;
+}
+
+NTSTATUS vulkan_escape(Escape& e) {
+    if (e.op == Escape::Trace) return driver_trace(e);
     if (e.op == Escape::Connect) return vk_connect(e);
     if (e.op == Escape::Disconnect) {
         vulkan_shutdown();

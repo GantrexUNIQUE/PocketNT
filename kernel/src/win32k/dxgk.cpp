@@ -1368,6 +1368,11 @@ NTSYS(NtGdiDdDDIEscape) {
     if (code == 4) return st::SUCCESS;
     if (*gp<u32>(p) == kGpu && have_gpu() && code == ::gpu::Escape::kMagic && size >= sizeof(::gpu::Escape))
         return gpu_escape(*gp<::gpu::Escape>(data));
+    // A line for the log comes before the rest: a driver that draws only through the window, or a session without
+    // Vulkan, still has to be able to say what went wrong.
+    if (*gp<u32>(p) == kGpu && code == ::pntvk::Escape::kMagic && size >= sizeof(::pntvk::Escape) &&
+        gp<::pntvk::Escape>(data)->op == ::pntvk::Escape::Trace)
+        return driver_trace(*gp<::pntvk::Escape>(data));
     if (*gp<u32>(p) == kGpu && have_gpu() && vulkan_available() && code == ::pntvk::Escape::kMagic && size >= sizeof(::pntvk::Escape))
         return vulkan_escape(*gp<::pntvk::Escape>(data));
     PN_INFO("[dxgk] escape type %u code %x, %u bytes, is not known", gp<u32>(p)[2], code, size);

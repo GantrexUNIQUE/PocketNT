@@ -2,6 +2,9 @@
 // C:\Users\user\AppData\Local\PocketNT\pntgl.log. With POCKETNT_GL_LOG=1 it also writes details.
 #include "gl.hpp"
 
+#include "../common/protocol.hpp"
+#include "../common/vk_protocol.hpp"
+
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -59,6 +62,35 @@ void append(const char* s) {
     ReleaseSRWLockExclusive(&lock);
 }
 
+// Also into the kernel's log, where the phone's report shows it beside everything else: a program that fails to
+// start often cannot be asked for its own file. It is the same escape the Vulkan ICD uses.
+void tell_kernel(const char* text) {
+    struct KmtEscape {  // D3DKMT_ESCAPE
+        UINT adapter, device, type, flags;
+        void* data;
+        UINT size, context;
+    };
+    using Fn = LONG(WINAPI*)(const KmtEscape*);
+    static Fn fn = nullptr;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+        if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
+        if (gdi) fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(gdi, "D3DKMTEscape")));
+    }
+    if (!fn) return;
+    char line[780];
+    snprintf(line, sizeof line, "[pntgl] %s", text);
+    pntvk::Escape e{};
+    e.magic = pntvk::Escape::kMagic;
+    e.op = pntvk::Escape::Trace;
+    e.a = static_cast<pntvk::u32>(strlen(line));
+    e.p = static_cast<pntvk::u64>(reinterpret_cast<uintptr_t>(line));
+    KmtEscape k{gpu::kGpuAdapter, 0, 0, 0, &e, sizeof e, 0};
+    (void)fn(&k);
+}
+
 bool loud() {
     if (verbose < 0) {
         WCHAR b[8] = {};
@@ -80,6 +112,7 @@ void say(const char* f, ...) {
     snprintf(line, sizeof line, "%lu %s\r\n", (unsigned long)GetTickCount(), b);
     append(line);
     OutputDebugStringA(b);
+    tell_kernel(b);
 }
 
 void note(const char* f, ...) {
@@ -97,6 +130,7 @@ void note(const char* f, ...) {
     char line[740];
     snprintf(line, sizeof line, "%lu [pntgl] %s\r\n", (unsigned long)GetTickCount(), b);
     append(line);
+    tell_kernel(b);
 }
 
 }  // namespace gl

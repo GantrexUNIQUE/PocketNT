@@ -1644,7 +1644,10 @@ bool direct_available(u64 hwnd) {
     return it != g_direct.end() && it->second->fd >= 0 && !it->second->active;
 }
 
-bool direct_configure(u64 hwnd, u32 w, u32 h, u32 count, void** out, u32 owner) {
+// `ahb_format` is the Android buffer format that matches what the program draws (1 RGBA, 5 BGRA): the frame is
+// shown straight, so the buffer has to have the same channel order the program writes.
+bool direct_configure(u64 hwnd, u32 w, u32 h, u32 count, void** out, u32 owner,
+                      u32 ahb_format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM) {
     if (!count || count > 8 || !w || !h || !out) return false;
     std::lock_guard lk(g_direct_mu);
     auto it = g_direct.find(hwnd);
@@ -1654,7 +1657,7 @@ bool direct_configure(u64 hwnd, u32 w, u32 h, u32 count, void** out, u32 owner) 
     desc.width = w;
     desc.height = h;
     desc.layers = 1;
-    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    desc.format = ahb_format ? ahb_format : AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
     desc.usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
     for (u32 i = 0; i < count; ++i) {
         AHardwareBuffer* b = nullptr;
@@ -1673,8 +1676,8 @@ bool direct_configure(u64 hwnd, u32 w, u32 h, u32 count, void** out, u32 owner) 
     for (u32 i = 0; i < count; ++i) out[i] = v->buffers[i];
     direct_tell(hwnd, numbers('C', {static_cast<i32>(w), static_cast<i32>(h), static_cast<i32>(count)}));
     direct_tell(hwnd, "G 1");
-    logf("[session] %s direct present of window %llx: %ux%u, %u Android buffers", owner == kDirectOpenGL ? "OpenGL" : "Vulkan",
-         static_cast<unsigned long long>(hwnd), w, h, count);
+    logf("[session] %s direct present of window %llx: %ux%u, %u Android buffers, format %u",
+         owner == kDirectOpenGL ? "OpenGL" : "Vulkan", static_cast<unsigned long long>(hwnd), w, h, count, desc.format);
     return true;
 }
 
@@ -1748,7 +1751,7 @@ void direct_serve(int fd) {
         switch (static_cast<DirectOp>(m.op)) {
         case DirectOp::Configure: {
             void* bufs[8] = {};
-            if (direct_configure(m.hwnd, m.a, m.b, m.c, bufs, kDirectVulkan)) {
+            if (direct_configure(m.hwnd, m.a, m.b, m.c, bufs, kDirectVulkan, m.d)) {
                 rep.ok = 1;
                 rep.value = m.c;
                 if (::send(fd, &rep, sizeof rep, MSG_NOSIGNAL) != sizeof rep) {

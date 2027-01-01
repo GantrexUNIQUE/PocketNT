@@ -48,11 +48,13 @@ bool IcdClient::connect() {
 
 void IcdClient::trace(const char* text) {
     if (!escape_ || !text || !text[0]) return;
+    char line[220];
+    std::snprintf(line, sizeof line, "[vk-icd] %s", text);
     Escape e{};
     e.magic = Escape::kMagic;
     e.op = Escape::Trace;
-    e.a = static_cast<u32>(std::strlen(text));
-    e.p = static_cast<u64>(reinterpret_cast<uintptr_t>(text));
+    e.a = static_cast<u32>(std::strlen(line));
+    e.p = static_cast<u64>(reinterpret_cast<uintptr_t>(line));
     (void)escape_(e);
 }
 

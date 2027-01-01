@@ -782,7 +782,7 @@ public final class MainActivity extends PanelActivity {
     protected int[] desktopSize() {
         if (savedResScale() == 0) {
             if (panel == null || panel.getWidth() <= 0 || panel.getHeight() <= 0) return new int[] {0, 0};
-            return new int[] {savedCustomResW(), savedCustomResH()};
+            return customRes();
         }
         int[] all = super.desktopSize(), shape = SHAPES[shape()];
         if (all[0] <= 0 || all[1] <= 0) return all;
@@ -1020,6 +1020,9 @@ public final class MainActivity extends PanelActivity {
                 try { th = Integer.parseInt(customH.getText().toString().trim()); } catch (Exception ignored) {}
                 rw = Math.max(320, Math.min(4096, tw));
                 rh = Math.max(240, Math.min(4096, th));
+                int[] t = turned(rw, rh, portrait());
+                rw = t[0];
+                rh = t[1];
             } else {
                 float each = (ext || chosen[0] != 0) ? 1f : Math.max(1f, scale() * 96f / autoDpi);
                 if (each < 1.2f) each = 1f;

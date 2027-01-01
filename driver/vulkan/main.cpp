@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -44,6 +45,27 @@
 using namespace pntvk;
 
 namespace {
+
+// The Android buffer format that matches a VkFormat, or 0 when frames of that format cannot be shown straight.
+// 1 is AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM, 5 is AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM.
+u64 now_ms() {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return static_cast<u64>(t.tv_sec) * 1000ull + static_cast<u64>(t.tv_nsec / 1000000);
+}
+
+u32 ahb_format_for(u32 vk_format) {
+    switch (vk_format) {
+    case 37u:  // VK_FORMAT_R8G8B8A8_UNORM
+    case 43u:  // VK_FORMAT_R8G8B8A8_SRGB
+        return 1u;
+    case 44u:  // VK_FORMAT_B8G8R8A8_UNORM
+    case 50u:  // VK_FORMAT_B8G8R8A8_SRGB
+        return 5u;
+    default:
+        return 0u;
+    }
+}
 
 #if defined(__ANDROID__)
 // Direct present: the kernel hosts the Android buffers of a window shown alone (kernel/src/win32k/host.cpp).
@@ -2866,6 +2888,22 @@ struct VulkanDaemon final : ControlHandler, Backend {
             return 0;
         }
         case Op::QueuePresent: {
+            // How fast the program is getting frames out, and by which road: it is the one number that says whether a
+            // program is held back by the way frames reach the screen.
+            {
+                static u64 frames = 0, since = 0;
+                const u64 now = now_ms();
+                if (!since) since = now;
+                if (++frames, now >= since + 2000) {
+                    const u64 h = in_size >= sizeof(QueuePresentReq) ? *reinterpret_cast<const u64*>(in) : 0;
+                    auto sw = swapchains.get(h);
+                    std::fprintf(stderr, "[vulkan] %.1f frames a second, %s\n", frames * 1000.0 / double(now - since),
+                                 sw && sw->direct ? "straight on the screen" : "through memory");
+                    std::fflush(stderr);
+                    frames = 0;
+                    since = now;
+                }
+            }
             if (in_size < sizeof(QueuePresentReq)) return -1;
             QueuePresentReq req{};
             std::memcpy(&req, in, sizeof(req));
@@ -3086,9 +3124,14 @@ struct VulkanDaemon final : ControlHandler, Backend {
             // them straight on the screen (no copy into the shared memory). Only RGBA8 is used this way.
 #if defined(__ANDROID__)
             std::vector<AHardwareBuffer*> ahbs;
-            if (sw->hwnd && req.format == VK_FORMAT_R8G8B8A8_UNORM && dev->p_get_ahb_props) {
+            const u32 ahb_format = ahb_format_for(req.format);
+            if (sw->hwnd && !ahb_format)
+                std::fprintf(stderr, "[vulkan] swapchain: format %u has no Android buffer, frames go through memory\n",
+                             req.format);
+            if (sw->hwnd && ahb_format && dev->p_get_ahb_props) {
                 DirectReply dr{};
-                if (direct_send(DirectOp::Configure, sw->hwnd, req.width, req.height, req.image_count, 0, dr) && dr.ok) {
+                if (direct_send(DirectOp::Configure, sw->hwnd, req.width, req.height, req.image_count, ahb_format, dr) &&
+                    dr.ok) {
                     bool all = true;
                     for (u32 k = 0; k < req.image_count && all; ++k) {
                         AHardwareBuffer* b = nullptr;

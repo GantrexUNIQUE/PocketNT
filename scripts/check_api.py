@@ -54,6 +54,13 @@ GUARDED = {
     "android/content/Context.createWindowContext(ILandroid/os/Bundle;)Landroid/content/Context;",
 }
 
+# The API list gives a class only the members it declares itself, and java.lang.AbstractStringBuilder,
+# where StringBuilder's setLength is declared, is not in the list at all. Such a call cannot be found,
+# and is reported as unknown; setLength has been there since API 1.
+UNLISTED = {
+    "java/lang/StringBuilder.setLength(I)V",
+}
+
 
 def main():
     dexdump, versions, dex = sys.argv[1:]
@@ -81,7 +88,7 @@ def main():
             continue
         s = since(cls, name + kind if kind.startswith("(") else name)
         what = f"{cls}.{name}{kind if kind.startswith('(') else ''}"
-        if (s is None or s > OLDEST) and what not in GUARDED:
+        if (s is None or s > OLDEST) and what not in GUARDED and what not in UNLISTED:
             bad.append(f"{what}: {'unknown' if s is None else f'only from API {s}'}")
     print("\n".join(bad))
     print(f"[api] {len(used)} uses, {len(bad)} not in API {OLDEST}")

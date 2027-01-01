@@ -109,10 +109,21 @@ void APIENTRY CopyBufferSubData(GLenum from, GLenum to, GLintptr a, GLintptr b, 
     memmove(y->data.data() + b, x->data.data() + a, size);
     y->touch(b, b + size);
 }
+// A program that maps a target with nothing bound is wrong, and it dies at once on the pointer it gets back: it is
+// given somewhere to write instead, so that the rest of its frame can say what it really meant. A program that keeps
+// to the standard never comes here.
+static thread_local unsigned char nowhere[128 * 1024];
+static thread_local bool in_nowhere = false;
+
 void* APIENTRY MapBufferRange(GLenum target, GLintptr at, GLsizeiptr size, GLbitfield how) {
     NEED(c) nullptr;
     Buffer* b = bound(*c, target);
-    if (!b) return say("[pntgl] glMapBufferRange(%04x, %lld, %lld, %x) has no buffer, from %s", target, (long long)at, (long long)size, how, who(__builtin_return_address(0))), nullptr;
+    if (!b) {
+        say("[pntgl] glMapBufferRange(%04x, %lld, %lld, %x) has no buffer, from %s", target, (long long)at, (long long)size, how, who(__builtin_return_address(0)));
+        if (size <= 0 || size_t(size) > sizeof nowhere) return nullptr;
+        memset(nowhere, 0, size_t(size)), in_nowhere = true;
+        return nowhere;
+    }
     if (b->mapped) return say("[pntgl] the buffer of %d bytes is already mapped", int(b->data.size())), dump_calls(), c->fail(GL_INVALID_OPERATION), nullptr;
     if (at < 0 || size <= 0 || size_t(at + size) > b->data.size())
         return say("[pntgl] a map of %lld at %lld does not fit the buffer of %d bytes", (long long)size, (long long)at, int(b->data.size())), dump_calls(),
@@ -123,7 +134,11 @@ void* APIENTRY MapBufferRange(GLenum target, GLintptr at, GLsizeiptr size, GLbit
 void* APIENTRY MapBuffer(GLenum target, GLenum how) {
     NEED(c) nullptr;
     Buffer* b = bound(*c, target);
-    if (!b) return say("[pntgl] glMapBuffer(%04x, %04x) has no buffer", target, how), nullptr;
+    if (!b) {
+        say("[pntgl] glMapBuffer(%04x, %04x) has no buffer", target, how);
+        memset(nowhere, 0, sizeof nowhere), in_nowhere = true;
+        return nowhere;
+    }
     return MapBufferRange(target, 0, b->data.size(), how == GL_READ_ONLY ? GL_MAP_READ_BIT : GL_MAP_WRITE_BIT);
 }
 void APIENTRY FlushMappedBufferRange(GLenum target, GLintptr at, GLsizeiptr size) {
@@ -133,7 +148,7 @@ void APIENTRY FlushMappedBufferRange(GLenum target, GLintptr at, GLsizeiptr size
 GLboolean APIENTRY UnmapBuffer(GLenum target) {
     NEED(c) 0;
     Buffer* b = bound(*c, target);
-    if (!b) return 0;
+    if (!b) return in_nowhere ? (in_nowhere = false, GL_TRUE) : 0;
     if (!b->mapped) return c->fail(GL_INVALID_OPERATION), 0;
     if (b->mapped & GL_MAP_WRITE_BIT && !(b->mapped & GL_MAP_FLUSH_EXPLICIT_BIT)) b->touch(b->map_at, b->map_at + b->map_size);
     b->mapped = 0;

@@ -385,10 +385,12 @@ struct VulkanDaemon final : ControlHandler, Backend {
     // SPIR-V modules arrive in pieces; this is what has come so far of each.
     struct ShaderUpload {
         u64 device = 0;
+        u64 seq = 0;  // to find the one begun longest ago when the table is full
         std::vector<u8> bytes;
         u32 filled = 0;
     };
     std::unordered_map<u64, ShaderUpload> shader_uploads;
+    u64 next_upload_seq = 1;
     std::unordered_map<u32, std::shared_ptr<SwapchainState>> present_maps;
     std::unordered_map<u32, std::shared_ptr<MemoryState>> exported_maps;
     u32 next_mem_id = 1;
@@ -1474,9 +1476,15 @@ struct VulkanDaemon final : ControlHandler, Backend {
             if (req.size > in_size - sizeof(req) || req.offset > req.total || req.size > req.total - req.offset) return -1;
             auto it = shader_uploads.find(req.upload);
             if (it == shader_uploads.end()) {
-                if (shader_uploads.size() >= 64) shader_uploads.clear();  // begun and never finished
+                if (shader_uploads.size() >= 8) {  // the oldest is one somebody began and never finished
+                    auto oldest = shader_uploads.begin();
+                    for (auto other = shader_uploads.begin(); other != shader_uploads.end(); ++other)
+                        if (other->second.seq < oldest->second.seq) oldest = other;
+                    shader_uploads.erase(oldest);
+                }
                 it = shader_uploads.emplace(req.upload, ShaderUpload{}).first;
                 it->second.device = req.device;
+                it->second.seq = next_upload_seq++;
                 it->second.bytes.resize(req.total);
             }
             ShaderUpload& up = it->second;

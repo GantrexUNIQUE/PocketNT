@@ -51,6 +51,7 @@ struct Escape {
         Wake = 3,     // a: which channel's `asked`
         Wait = 4,     // a: a channel, b: until its `answered` is not this, p: milliseconds
         Present = 5,  // p: a PresentWindow
+        Trace = 9,    // p: a line from a Windows driver for the log, a: its length (driver/common/vk_protocol.hpp agrees)
     };
     u32 magic = kMagic;
     u32 op = 0;

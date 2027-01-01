@@ -29,7 +29,6 @@ static HWND g_window;
 static bool g_shown, g_looking;
 static ULONGLONG g_scanned;  // when the programs were last looked for
 static uint64_t g_generation;  // bumps when the programs or the pins change
-static bool g_shown, g_looking;
 static std::vector<Program> g_all;
 static std::vector<std::wstring> g_pins;
 static std::wstring g_typed;

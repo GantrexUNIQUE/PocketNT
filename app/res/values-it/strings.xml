@@ -472,4 +472,28 @@
     <string name="pointer_speed_reset" formatted="false">Ripristina al 100%</string>
     <string name="bar_capture_mouse">Acquisisci mouse</string>
     <string name="mouse_capture_on">Il mouse è acquisito da Windows. Apri il menu PocketNT con un tocco o con il pulsante del menu sulla barra delle applicazioni per cambiare l’impostazione.</string>
+    <string name="error_iso_file">This disc image has no Windows 11 Arm64 %1$s in it. PocketNT installs the Arm version of Windows, not the x64 one.</string>
+    <string name="keyboard_layouts">Additional Windows keyboards</string>
+    <string name="keyboard_ctrl_shift">Ctrl+Shift switches keyboards: Right Shift next, Left Shift previous</string>
+    <string name="keyboard_layouts_restart">Save your work before restarting Windows. Alt+Shift changes languages. Ctrl+Right Shift goes to the next keyboard, Ctrl+Left Shift to the previous one, as on Windows.</string>
+    <string name="keyboard_only">%1$s is the only keyboard for this language. Use Alt+Shift to change languages.</string>
+    <string name="bar_home_key">Windows key</string>
+    <string name="bar_usb_optical">USB optical drive</string>
+    <string name="usb_none">No USB optical drive found.</string>
+    <string name="usb_denied">USB permission was denied.</string>
+    <string name="usb_connected">USB drive connected as E: (%1$s).</string>
+    <string name="usb_no_disc">Drive found (%1$s), waiting for a readable disc…</string>
+    <string name="usb_again">Windows has to start again to see the drive. Save your work first.</string>
+    <string name="usb_failed">Could not open the USB optical drive.</string>
+    <string name="program_ssh">Connect to another computer over SSH</string>
+    <string name="display_three_finger_menu">Three-finger tap opens menu</string>
+    <string name="external_keys">87 keys</string>
+    <string name="external_pad">Touchpad</string>
+    <string name="external_num">Numpad</string>
+    <string name="external_soft">Soft keys</string>
+    <string name="external_hide">Hide</string>
+    <string name="external_expand">Show</string>
+    <string name="external_resize">Drag to resize the keyboard</string>
+    <string name="external_pad_gestures">Tap to click\nHold, then slide to drag\nTwo fingers to scroll\nTap with two fingers\nto right-click</string>
+    <string name="external_controls">Control Windows from this phone</string>
 </resources>

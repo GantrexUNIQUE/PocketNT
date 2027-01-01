@@ -5,6 +5,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
 #include "../crash.hpp"
 #include "../boot.hpp"
 #include "../image.hpp"
@@ -26,6 +30,92 @@ static u64 affinity_mask() {
     const u32 n = g_config.cpus;
     return n >= 64 ? ~0ull : (1ull << n) - 1;
 }
+
+static bool apply_host_affinity(int host_tid, u64 mask) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (u32 c = 0; c < g_config.cpus && c < 64; ++c)
+        if (mask & (1ull << c)) CPU_SET(c, &set);
+    if (CPU_COUNT(&set) == 0) return false;
+    return sched_setaffinity(host_tid, sizeof set, &set) == 0;
+}
+
+// POCKETNT_FAST_CORES=1 puts Windows programs on the fastest cores of the phone, as the
+// frequency table of the kernel says. Without it, or when the cores are all alike, every core.
+u64 default_process_affinity() {
+    static u64 mask = 0;
+    static bool ready = false;
+    if (ready) return mask;
+    ready = true;
+    const u64 all = affinity_mask();
+    mask = all;
+    const char* env = std::getenv("POCKETNT_FAST_CORES");
+    if (!env || !*env || !std::strcmp(env, "0")) return mask;
+    cpu_set_t here;
+    CPU_ZERO(&here);
+    if (sched_getaffinity(0, sizeof here, &here) != 0) return mask;
+    long freq[64] = {};
+    long best = 0;
+    for (u32 c = 0; c < g_config.cpus && c < 64; ++c) {
+        if (!CPU_ISSET(c, &here)) {
+            freq[c] = -1;
+            continue;
+        }
+        char path[96];
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", c);
+        long khz = 0;
+        if (FILE* f = std::fopen(path, "re")) {
+            if (std::fscanf(f, "%ld", &khz) != 1) khz = 0;
+            std::fclose(f);
+        }
+        freq[c] = khz;
+        if (khz > best) best = khz;
+    }
+    if (best <= 0) return mask;
+    u64 fast = 0;
+    for (u32 c = 0; c < g_config.cpus && c < 64; ++c)
+        if (freq[c] == best) fast |= 1ull << c;
+    if (fast && fast != all) mask = fast;
+    return mask;
+}
+
+u64 process_affinity_mask() {
+    const u64 m = process().affinity;
+    return m ? m : default_process_affinity();
+}
+
+u64 thread_affinity_mask(const Thread& th) {
+    if (th.affinity) return th.affinity;
+    return th.remote ? affinity_mask() : process_affinity_mask();
+}
+
+bool set_thread_affinity_mask(Thread& th, u64 mask) {
+    if (!mask || (mask & ~affinity_mask())) return false;
+    th.affinity = mask;
+    if (th.host_tid > 0) apply_host_affinity(th.host_tid, mask);
+    return true;
+}
+
+bool set_process_affinity_mask(Process& p, u64 mask) {
+    if (!mask || (mask & ~affinity_mask())) return false;
+    p.affinity = mask;
+    for (auto& t : live_threads()) {
+        t->affinity = mask;
+        if (t->host_tid > 0) apply_host_affinity(t->host_tid, mask);
+    }
+    return true;
+}
+
+void apply_startup_affinity() {
+    const u64 m = default_process_affinity();
+    if (m != affinity_mask()) apply_host_affinity(0, m);
+}
+
+void apply_thread_affinity(Thread& th) {
+    const u64 m = thread_affinity_mask(th);
+    if (m != affinity_mask()) apply_host_affinity(0, m);
+}
+
 
 static bool is_self_process(u64 h) {
     if (h == kCurrentProcess) return true;

@@ -186,6 +186,7 @@ public final class ProgramActivity extends PanelActivity {
         // addScreenKeysButton();  // removed: the gamepad is driven by the floating button and its menu
         addDockButton();
         addCaptureButton();
+        addHelpSettings();
     }
 
     /** The window is there. */

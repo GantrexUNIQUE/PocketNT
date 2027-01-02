@@ -323,6 +323,7 @@ public final class MainActivity extends PanelActivity {
         starLine = barButton(R.string.star_give, R.drawable.ic_menu_star, () -> Star.give(this));
         matchStar();
         matchUpdate();
+        addHelpSettings();
     }
 
     @Override

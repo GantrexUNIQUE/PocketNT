@@ -21,10 +21,6 @@ final class Help {
         List<Runnable> does = new ArrayList<>();
         names.add(a.getString(R.string.help_report));
         does.add(() -> Report.show(a));
-        names.add(a.getString(R.string.help_gl_driver, GlDriver.choiceName(a)));
-        does.add(() -> GlDriver.choose(a));
-        names.add(a.getString(R.string.help_present, PresentMode.choiceName(a)));
-        does.add(() -> PresentMode.choose(a));
         if (Gpu.fits()) {
             boolean off = Gpu.unwanted(a);
             names.add(a.getString(off ? R.string.gpu_on : R.string.gpu_off));
@@ -33,35 +29,6 @@ final class Help {
                 Toast.makeText(a, R.string.gpu_next_start, Toast.LENGTH_LONG).show();
             });
         }
-        boolean hudOn = Hud.wanted(a);
-        names.add(a.getString(hudOn ? R.string.help_hud_off : R.string.help_hud_on));
-        does.add(() -> Hud.setWanted(a, !hudOn));
-        boolean fastOn = FastCores.wanted(a);
-        names.add(a.getString(fastOn ? R.string.help_fast_off : R.string.help_fast_on));
-        does.add(() -> {
-            FastCores.setWanted(a, !fastOn);
-            Toast.makeText(a, R.string.gpu_next_start, Toast.LENGTH_LONG).show();
-        });
-        if (Logging.wanted(a) || Logging.glWanted(a)) {
-            names.add(a.getString(R.string.help_logs_off));
-            does.add(() -> {
-                Logging.setWanted(a, false);
-                Logging.setGlWanted(a, false);
-                Toast.makeText(a, R.string.gpu_next_start, Toast.LENGTH_LONG).show();
-            });
-        }
-        boolean logOn = Logging.wanted(a);
-        names.add(a.getString(logOn ? R.string.help_log_off : R.string.help_log_on));
-        does.add(() -> {
-            Logging.setWanted(a, !logOn);
-            Toast.makeText(a, R.string.gpu_next_start, Toast.LENGTH_LONG).show();
-        });
-        boolean glLogOn = Logging.glWanted(a);
-        names.add(a.getString(glLogOn ? R.string.help_gl_log_off : R.string.help_gl_log_on));
-        does.add(() -> {
-            Logging.setGlWanted(a, !glLogOn);
-            Toast.makeText(a, R.string.gpu_next_start, Toast.LENGTH_LONG).show();
-        });
         names.add(a.getString(R.string.kept_title));
         does.add(() -> Kept.show(a));
         names.add(a.getString(R.string.help_updates, Updates.version(a)));

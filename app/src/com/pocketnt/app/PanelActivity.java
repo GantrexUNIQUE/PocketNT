@@ -1602,6 +1602,10 @@ abstract class PanelActivity extends Activity implements Link.Listener {
 
     /** On the bar's other page. */
     protected TextView barButton(int label, int icon, Runnable r) {
+        return barButton(getString(label), icon, r);
+    }
+
+    protected TextView barButton(CharSequence label, int icon, Runnable r) {
         TextView t = line(label, icon, () -> {
             showBar(false);
             r.run();
@@ -1610,8 +1614,41 @@ abstract class PanelActivity extends Activity implements Link.Listener {
         return t;
     }
 
+    /** The settings this fork adds to the bar's other page, where Help keeps only what the project offers. */
+    protected void addHelpSettings() {
+        barButton(getString(R.string.help_gl_driver, GlDriver.choiceName(this)), R.drawable.ic_menu_chip, () -> GlDriver.choose(this));
+        barButton(getString(R.string.help_present, PresentMode.choiceName(this)), R.drawable.ic_menu_display, () -> PresentMode.choose(this));
+        boolean hudOn = Hud.wanted(this);
+        barButton(getString(hudOn ? R.string.help_hud_off : R.string.help_hud_on), R.drawable.ic_menu_features, () -> Hud.setWanted(this, !hudOn));
+        boolean fastOn = FastCores.wanted(this);
+        barButton(getString(fastOn ? R.string.help_fast_off : R.string.help_fast_on), R.drawable.ic_menu_chip, () -> {
+            FastCores.setWanted(this, !fastOn);
+            Toast.makeText(this, R.string.gpu_next_start, Toast.LENGTH_LONG).show();
+        });
+        if (Logging.wanted(this) || Logging.glWanted(this))
+            barButton(getString(R.string.help_logs_off), R.drawable.ic_menu_log, () -> {
+                Logging.setWanted(this, false);
+                Logging.setGlWanted(this, false);
+                Toast.makeText(this, R.string.gpu_next_start, Toast.LENGTH_LONG).show();
+            });
+        boolean logOn = Logging.wanted(this);
+        barButton(getString(logOn ? R.string.help_log_off : R.string.help_log_on), R.drawable.ic_menu_log, () -> {
+            Logging.setWanted(this, !logOn);
+            Toast.makeText(this, R.string.gpu_next_start, Toast.LENGTH_LONG).show();
+        });
+        boolean glLogOn = Logging.glWanted(this);
+        barButton(getString(glLogOn ? R.string.help_gl_log_off : R.string.help_gl_log_on), R.drawable.ic_menu_log, () -> {
+            Logging.setGlWanted(this, !glLogOn);
+            Toast.makeText(this, R.string.gpu_next_start, Toast.LENGTH_LONG).show();
+        });
+    }
+
     protected TextView line(int label, int icon, Runnable r) {
-        TextView t = pressed(text(getString(label), 14, getColor(R.color.ink)), r);
+        return line(getString(label), icon, r);
+    }
+
+    protected TextView line(CharSequence label, int icon, Runnable r) {
+        TextView t = pressed(text(label.toString(), 14, getColor(R.color.ink)), r);
         android.graphics.drawable.Drawable d = getDrawable(icon).mutate();
         d.setTint(getColor(R.color.ink));
         d.setBounds(0, 0, dp(20), dp(20));

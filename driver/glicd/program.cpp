@@ -176,8 +176,15 @@ const glsl::Shader& fixed_vertex() {
     return v;
 }
 
+// A line is short, so the text of a shader goes in pieces.
+static void say_long(const char* what, const std::string& text) {
+    for (size_t at = 0; at < text.size(); at += 480)
+        say("[pntgl] %s (%u of %u): %s", what, unsigned(at / 480 + 1), unsigned((text.size() + 479) / 480), text.substr(at, 480).c_str());
+}
+
 bool link(Program& p, const glsl::Shader* v, const glsl::Shader* g, const glsl::Shader* f) {
     static const glsl::Shader nothing = glsl::translate(glsl::Stage::Fragment, 110, "void main() { gl_FragColor = vec4(0.0); }");
+    const bool fixed = !v;
     if (!v) v = &fixed_vertex(), say("[pntgl] a program has a fragment shader only: the fixed pipeline makes the vertices");
     Device& d = *Device::get();
     p.no_gradients = false, p.apart_now = p.apart;
@@ -195,6 +202,11 @@ bool link(Program& p, const glsl::Shader* v, const glsl::Shader* g, const glsl::
         if (FAILED(d.device->CreateBuffer(&b, nullptr, p.constants.put()))) return p.log = "ERROR: too many uniforms\n", false;
     }
     ready(&p);
+    // What the fixed pipeline's vertices became, so a screen that comes out black can be read back.
+    if (fixed) {
+        static std::atomic<int> shown{0};
+        if (shown.fetch_add(1) < 2) say_long("vertex, as Direct3D gets it", p.l.vertex), say_long("fragment, as Direct3D gets it", p.l.fragment);
+    }
     return true;
 }
 

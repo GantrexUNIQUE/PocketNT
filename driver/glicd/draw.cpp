@@ -702,6 +702,19 @@ void draw(const Draw& w) {
     values.instance = int(w.instance), values.number = w.number, values.indirect_at = w.args ? int(w.args_at) + (w.type ? 12 : 8) : -1;
     values.groups[0] = w.type != 0;  // arrays have no base vertex
     values.turned = c->upper_left ? 1 : -1;
+    if (p.l.fixed) {
+        note("fixed vertices: viewport %d %d %d %d turned %g size %g blend %d", c->viewport[0], c->viewport[1], c->viewport[2],
+             c->viewport[3], values.turned, values.size, int(c->enabled(GL_BLEND)));
+        for (const glsl::Variable& v : p.l.samplers) {
+            const int unit = v.location < 16 ? p.units[v.location] : -1;
+            const Texture* t = nullptr;
+            if (unit >= 0 && unit < 32) {
+                const int slot = target_slot(target_of(v.type.sampler));
+                if (c->units[unit].t[slot]) t = c->units[unit].t[slot].get();
+            }
+            note("  sampler %s: unit %d, texture %dx%d", v.name.c_str(), unit, t ? t->w : 0, t ? t->h : 0);
+        }
+    }
     if (const bool back = !c->many_ports && c->depth_range[0] > c->depth_range[1]; c->zero_to_one) values.depth_from[0] = back ? -1 : 1, values.depth_from[1] = back ? 1 : 0;
     else values.depth_from[0] = back ? -0.5f : 0.5f, values.depth_from[1] = 0.5f;
     values.size = widen == kPoints ? own_size ? 0 : c->point_size : roundf(c->line_width);

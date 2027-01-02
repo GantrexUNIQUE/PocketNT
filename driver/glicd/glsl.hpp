@@ -80,6 +80,7 @@ struct Linked {
     std::string compute;
     std::string points, lines;            // geometry shaders that make points and lines wider
     bool sized = false;                   // the vertex shader says how large its points are
+    bool fixed = false;                   // the fixed pipeline makes the vertices
     bool second = false;                  // two colors for blending
     int corners = 0;                      // that the geometry shader takes
     std::vector<Captured> captured;

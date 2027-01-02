@@ -190,6 +190,7 @@ bool link(Program& p, const glsl::Shader* v, const glsl::Shader* g, const glsl::
     p.no_gradients = false, p.apart_now = p.apart;
     p.l = glsl::link(*v, g, f ? *f : nothing, p.wanted);
     if (!p.l.error.empty()) return p.log = p.l.error, false;
+    p.l.fixed = fixed;
     Lock l(d);
     for (auto& s : p.shaders) s = {};
     for (auto& w : p.wide) w.reset();

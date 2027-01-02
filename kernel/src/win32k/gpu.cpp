@@ -19,7 +19,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <map>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "../boot.hpp"
@@ -41,6 +43,11 @@ std::mutex g_mu;
 int g_sock = -1;
 Header* g_header = nullptr;
 u64 g_ring_at = 0;
+struct Mapped {
+    u64 size;
+    std::string file;  // that a Mac shares with us
+};
+std::map<u64, Mapped> g_arenas;  // by where each is
 
 // Where the Vulkan process is outside of the machine that this Linux is in: the folder whose files are memory of both.
 const char* remote() {
@@ -178,8 +185,8 @@ NTSTATUS add_arena(Escape& e) {
     ArenaRequest q{e.a, 0, e.p};
     u32 number = 0;
     std::vector<int> fds;
+    char name[48] = "";
     if (remote()) {
-        char name[48];
         const int fd = remote_file(q.size, name);
         if (fd < 0) return st::NO_MEMORY;
         const u32 seen = g_header->answers;
@@ -197,8 +204,25 @@ NTSTATUS add_arena(Escape& e) {
     PN_INFO("[gpu] arena %u: %llu MB at %llx", number, static_cast<unsigned long long>(q.size >> 20), static_cast<unsigned long long>(base));
     const bool upload = q.kind == Upload;
     gpu_stats_add_memory(current_pid(), upload ? q.size : 0, upload ? 0 : q.size, q.size);
+    g_arenas[base] = {q.size, name};
     e.b = number;
     e.p = base;
+    return st::SUCCESS;
+}
+
+// The program is done with an arena, and tells the Vulkan process through the ring, which lets go of its own mapping then. Of a file shared
+// with a Mac the name goes only now: the machine opens it again for each part that it maps.
+NTSTATUS free_arena(Escape& e) {
+    std::lock_guard lk(g_mu);
+    const auto arena = g_arenas.find(e.p);
+    if (arena == g_arenas.end()) return st::INVALID_PARAMETER;
+    const auto [size, file] = arena->second;
+    if (NTSTATUS s = AddressSpace::get().unmap_view(e.p); !nt_success(s)) return s;
+    g_arenas.erase(arena);
+    if (!file.empty() && ::unlink((std::string(remote()) + "/" + file).c_str()) != 0) logf("[gpu] %s stays: %s", file.c_str(), strerror(errno));
+    PN_INFO("[gpu] the %llu MB at %llx are given back", static_cast<unsigned long long>(size >> 20), static_cast<unsigned long long>(e.p));
+    const bool upload = e.a == Upload;
+    gpu_stats_sub_memory(current_pid(), upload ? size : 0, upload ? 0 : size, size);
     return st::SUCCESS;
 }
 
@@ -220,6 +244,9 @@ bool gpu_remote_info(DeviceInfo& info) {
 
 u32 gpu_submitted() { return g_header ? __atomic_load_n(&g_header->submitted, __ATOMIC_ACQUIRE) : 0; }
 bool gpu_done(u32 serial) { return !g_header || g_header->lost || static_cast<i32>(g_header->completed - serial) >= 0; }
+void gpu_crossed() {
+    if (g_header) __atomic_fetch_add(&g_header->crossed, 1, __ATOMIC_RELEASE);
+}
 bool gpu_lost() { return g_header && g_header->lost; }
 void gpu_wait(u32 serial) {
     while (!gpu_done(serial)) {
@@ -232,6 +259,7 @@ namespace {
 u64 g_direct_hwnd = 0, g_direct_failed = 0;  // the window that the images are for; a size that there were none for
 u64 g_direct_used = 0;                       // when that window last had a frame for them
 u32 g_direct_last = 0;                       // the images themselves, also while they are not to be presented to
+u64 g_direct_others = 0;                     // when a frame of their size was last presented that was not that window's
 
 struct RawPacket {
     std::vector<u8> data;
@@ -304,10 +332,27 @@ bool gpu_direct_take_frame(u64 memory, u32 bytes, u32 mips, DirectFrame& f) {
     return f.slot < kDirectSlots;
 }
 
+bool gpu_direct_is_of(u64 hwnd, const DirectFrame& f) {
+    std::lock_guard lk(g_mu);
+    return hwnd && hwnd == g_direct_hwnd && f.swap_id == g_direct_last;
+}
+
+bool gpu_direct_fits(u32 width, u32 height, u64 hwnd) {
+    std::lock_guard lk(g_mu);
+    return !g_header || !g_direct_last || (hwnd == g_direct_hwnd && g_header->direct_width == width && g_header->direct_height == height);
+}
+
+void gpu_direct_others(u32 width, u32 height, u64 hwnd) {
+    std::lock_guard lk(g_mu);
+    if (!g_header || !g_direct_last || hwnd == g_direct_hwnd || g_header->direct_width != width || g_header->direct_height != height) return;
+    g_direct_others = now_ms();
+    __atomic_store_n(&g_header->direct_swap_id, 0, __ATOMIC_RELEASE);
+}
+
 bool gpu_direct_read(const DirectFrame& f) {
-    static std::mutex one;
-    std::lock_guard lk(one);
-    if (!g_header || g_header->lost) return false;
+    gpu_wait(f.serial);  // before that the image has an older frame
+    std::lock_guard lk(g_mu);  // the images stay meanwhile
+    if (!g_header || g_header->lost || f.swap_id != g_direct_last) return false;
     std::memcpy(const_cast<DirectFrame*>(&g_header->direct_read), &f, sizeof f);
     const u32 want = g_header->direct_want + 1;
     __atomic_store_n(&g_header->direct_want, want, __ATOMIC_SEQ_CST);
@@ -315,13 +360,13 @@ bool gpu_direct_read(const DirectFrame& f) {
         g_header->sleeping = 0;
         syscall(SYS_futex, &g_header->sleeping, FUTEX_WAKE, 1, nullptr, nullptr, 0);
     }
-    for (int i = 0; i < 10; ++i) {
+    // For as long as it takes, as gpu_wait does: a copy that comes after the caller went on would put red where blue is expected.
+    for (;;) {
         const u32 have = __atomic_load_n(&g_header->direct_have, __ATOMIC_ACQUIRE);
         if (have == want) return true;
         if (g_header->lost) return false;
         wait_word(&g_header->direct_have, have, 100);
     }
-    return false;
 }
 
 bool gpu_direct_turn(u64 hwnd) {
@@ -352,6 +397,7 @@ u32 gpu_direct_ensure(u32 width, u32 height, u64 hwnd) {
     }
     if (g_direct_last && g_direct_hwnd == hwnd && g_header->direct_width == width && g_header->direct_height == height) {
         g_direct_used = now;
+        if (now - g_direct_others < 1000) return 0;
         if (cur) return cur;
         // The ones from before, if no others were shown since and no display came that does not have them.
         if (display().direct_next_id.load(std::memory_order_relaxed) == g_direct_last + 1) {
@@ -404,7 +450,9 @@ NTSTATUS gpu_escape(Escape& e) {
     if (!g_header) return st::INVALID_PARAMETER;
     switch (e.op) {
     case Escape::AddArena: return add_arena(e);
+    case Escape::FreeArena: return free_arena(e);
     case Escape::Known: e.b = dxgk::shared_known(e.a); return st::SUCCESS;
+    case Escape::Crossing: e.p = dxgk::crossing_of(e.a); return st::SUCCESS;
     case Escape::Shown: e.b = frames_shown(e.a); return st::SUCCESS;
     case Escape::Wake:
         if (remote()) return tell(g_sock, Remote::Wake, 0, 0, "") ? st::SUCCESS : st::UNSUCCESSFUL;

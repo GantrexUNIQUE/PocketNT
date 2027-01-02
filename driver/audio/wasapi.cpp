@@ -19,6 +19,22 @@
 #include <mutex>
 #include <string>
 
+// What Windows' volume mixer asks every session for, and leaves it out if it has none. It is in no header. Known is that it goes on from
+// IAudioSessionControl2, which functions the mixer calls, and what these answer on a Windows 11.
+MIDL_INTERFACE("1167B081-0746-45F0-9ECD-97CC50DE3A1F")
+SessionForMixer : public IAudioSessionControl2 {
+    virtual HRESULT STDMETHODCALLTYPE Unknown17() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown18() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Zero(DWORD* zero) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Volume(float* volume) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Properties(IPropertyStore** store) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown22() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown23() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown24() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown25() = 0;
+};
+__CRT_UUID_DECL(SessionForMixer, 0x1167B081, 0x0746, 0x45F0, 0x9E, 0xCD, 0x97, 0xCC, 0x50, 0xDE, 0x3A, 0x1F)
+
 // The headers name this one only.
 MIDL_INTERFACE("C02216F6-8C67-4B5B-9D00-D008E73E0064")
 IAudioMeterInformation : public IUnknown {
@@ -28,6 +44,39 @@ IAudioMeterInformation : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE QueryHardwareSupport(DWORD* mask) = 0;
 };
 __CRT_UUID_DECL(IAudioMeterInformation, 0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64)
+
+// What Windows' sound settings ask every device for, and do without it if it has none. It is in no header. Known is what they call, and what
+// these two answer for each device of a Windows 11.
+MIDL_INTERFACE("4AD09240-33FE-47F1-B228-2AB7E800E564")
+DeviceForSettings : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Unknown3() = 0;
+    virtual HRESULT STDMETHODCALLTYPE State(DWORD* state) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown5() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown6() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown7() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Zero(DWORD* zero) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown9() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown10() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown11() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown12() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown13() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown14() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Unknown15() = 0;
+};
+__CRT_UUID_DECL(DeviceForSettings, 0x4AD09240, 0x33FE, 0x47F1, 0xB2, 0x28, 0x2A, 0xB7, 0xE8, 0x00, 0xE5, 0x64)
+
+// Undocumented PnP enumerator queried by dmusic.dll on MMDeviceEnumerator without checking HRESULT or pointer.
+MIDL_INTERFACE("3E52272F-3C89-45F8-BE26-CB3B91AB42A0")
+IMMDeviceEnumeratorPrivate : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE EnumDevnodes(const GUID* arg0, void** out) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EnumDeviceInterfaces(REFGUID category, IMMDeviceCollection** out) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceInterfaceFromPnpId(LPCWSTR pnp_id, void** out) = 0;
+    virtual HRESULT STDMETHODCALLTYPE RegisterPnpHandleNotificationCallback(void* arg0, void* arg1) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UnregisterPnpHandleNotificationCallback(void* arg0, void* arg1) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDevnodeFromDeviceInstanceId(LPCWSTR instance_id, void** out) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EnumDeviceInterfaces2(REFGUID category, DWORD flags, void** out) = 0;
+};
+__CRT_UUID_DECL(IMMDeviceEnumeratorPrivate, 0x3E52272F, 0x3C89, 0x45F8, 0xBE, 0x26, 0xCB, 0x3B, 0x91, 0xAB, 0x42, 0xA0)
 
 std::atomic<LONG> g_objects{0};
 
@@ -68,29 +117,90 @@ UINT64 now_100ns() {
     return static_cast<UINT64>(static_cast<double>(t.QuadPart) * 1e7 / static_cast<double>(f.QuadPart));
 }
 
-// ---- a session: the streams of this process that share a volume ------------------------------
+// ---- a session: the streams of this process that share a volume, or all of another program's --
 
 struct Client;
 struct Session {
+    Session() { CoCreateGuid(&group); }
     GUID id{};
+    bool recording = false;  // each device has its own
+    DWORD pid = 0;           // of another program, of which the kernel tells; 0: of this one
+    std::wstring file;       // and that program
+    struct Told {
+        int state = -1;  // AudioSessionState; -1: nobody knows of it
+        float volume = 1;
+        bool mute = false;
+    } told;  // last, to those who listen (Watch)
     float volume = 1;
     bool mute = false;
     std::vector<Client*> clients;
     std::wstring name, icon;
-    GUID group{};
+    GUID group{};  // one of its own, until a program gives several the same: the volume mixer has one slider for a group
+    std::vector<IAudioSessionEvents*> listeners;
 };
 std::recursive_mutex g_sessions_mu;
 std::vector<Session*> g_sessions;  // they stay until the process ends
 
-Session* session_of(LPCGUID id) {
+// Tells everybody who asked to hear of a session. Without the lock: they may ask something back.
+template <typename Call>
+void tell(Session* s, Call call) {
+    std::vector<IAudioSessionEvents*> all;
+    {
+        std::lock_guard lk(g_sessions_mu);
+        all = s->listeners;
+        for (auto* e : all) e->AddRef();
+    }
+    for (auto* e : all) {
+        call(e);
+        e->Release();
+    }
+}
+
+Session* session_of(LPCGUID id, bool recording) {
     std::lock_guard lk(g_sessions_mu);
     const GUID& want = id ? *id : kNoGuid;
     for (Session* s : g_sessions)
-        if (IsEqualGUID(s->id, want)) return s;
+        if (!s->pid && s->recording == recording && IsEqualGUID(s->id, want)) return s;
     auto* s = new Session;
     s->id = want;
+    s->recording = recording;
     g_sessions.push_back(s);
     return s;
+}
+
+std::wstring file_of(HANDLE process) {
+    wchar_t file[600] = L"";
+    DWORD n = 600;
+    return QueryFullProcessImageNameW(process, PROCESS_NAME_NATIVE, file, &n) ? file : L"";
+}
+
+// What the kernel says of another program. A muted one plays with a gain of 0.
+void learn(Session* s, const sound::AppLevel& now) {
+    if (now.gain > 0) s->volume = now.gain, s->mute = false;
+    else if (!s->mute) s->volume = 0;
+}
+bool look_up(Session* s, sound::AppLevel& now) {  // false: it has nothing to play any more
+    for (const auto& one : programs())
+        if (one.pid == s->pid) return now = one, learn(s, now), true;
+    return false;
+}
+
+// The sessions of the other programs that play; microphones are not told of.
+std::vector<Session*> others() {
+    std::vector<Session*> all;
+    for (const auto& one : programs()) {
+        if (one.pid == GetCurrentProcessId()) continue;
+        auto it = std::find_if(g_sessions.begin(), g_sessions.end(), [&](Session* s) { return s->pid == one.pid; });
+        Session* s = it != g_sessions.end() ? *it : nullptr;
+        if (!s) g_sessions.push_back(s = new Session), s->pid = one.pid;
+        if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, one.pid)) {
+            s->file = file_of(process);
+            CloseHandle(process);
+        }
+        learn(s, one);
+        all.push_back(s);
+    }
+    return all;
 }
 
 // ---- a client --------------------------------------------------------------------------------
@@ -128,7 +238,7 @@ struct Client final : Object<IAudioClient3> {
         frames = static_cast<UINT32>((duration * parsed.rate + 9999999) / 10000000);
         this->flags = flags;
         piece.resize(size_t(frames) * parsed.align);
-        session = session_of(session_id);
+        session = session_of(session_id, recording);
         std::lock_guard sessions(g_sessions_mu);
         session->clients.push_back(this);
         set_gain();
@@ -169,6 +279,7 @@ struct Client final : Object<IAudioClient3> {
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Start() override {
+        Told told(this);
         std::lock_guard lk(mu);
         if (!stream.is_open()) return AUDCLNT_E_NOT_INITIALIZED;
         if (running) return AUDCLNT_E_NOT_STOPPED;
@@ -183,6 +294,7 @@ struct Client final : Object<IAudioClient3> {
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Stop() override {
+        Told told(this);
         std::lock_guard lk(mu);
         if (!stream.is_open()) return AUDCLNT_E_NOT_INITIALIZED;
         if (!running) return S_FALSE;
@@ -212,7 +324,16 @@ struct Client final : Object<IAudioClient3> {
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE SetClientProperties(const AudioClientProperties* p) override {
+        constexpr UINT32 kWithoutOptions = 12, kWithOptions = 16, kLater = 32;
+        constexpr DWORD kAmbisonics = 8;
+        if (stream.is_open()) return AUDCLNT_E_ALREADY_INITIALIZED;
         if (!p) return E_POINTER;
+        if (p->cbSize != kWithoutOptions && p->cbSize != kWithOptions && p->cbSize != kLater) return E_INVALIDARG;
+        if (const DWORD options = p->cbSize == kWithoutOptions ? 0 : static_cast<DWORD>(p->Options)) {
+            if (options & ~15u) return E_INVALIDARG;
+            if (options & kAmbisonics) return recording ? AUDCLNT_E_WRONG_ENDPOINT_TYPE : HRESULT(0x88890043);
+        }
+        if (static_cast<UINT32>(p->eCategory) > 14) return E_INVALIDARG;
         return p->bIsOffload ? AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE : S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetBufferSizeLimits(const WAVEFORMATEX*, WINBOOL, REFERENCE_TIME*, REFERENCE_TIME*) override {
@@ -220,6 +341,8 @@ struct Client final : Object<IAudioClient3> {
     }
     HRESULT STDMETHODCALLTYPE GetSharedModeEnginePeriod(const WAVEFORMATEX* f, UINT32* usual, UINT32* step, UINT32* least, UINT32* most) override {
         if (!f || !usual || !step || !least || !most) return E_POINTER;
+        Format parsed;
+        if (!parsed.parse(f) || parsed.rate != sound::kRate) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         *usual = *step = *least = *most = f->nSamplesPerSec / 100;
         return S_OK;
     }
@@ -235,6 +358,20 @@ struct Client final : Object<IAudioClient3> {
     }
 
     bool capturing() const { return recording || loopback; }
+    // Says to who wants to hear it whether the session began or ended to be active, when all locks are free again.
+    struct Told {
+        explicit Told(Client* c) : c(c), before(active()) {}
+        ~Told() {
+            if (const bool now = active(); c->session && now != before)
+                tell(c->session, [&](IAudioSessionEvents* e) { e->OnStateChanged(now ? AudioSessionStateActive : AudioSessionStateInactive); });
+        }
+        bool active() const {
+            std::lock_guard lk(g_sessions_mu);
+            return c->session && std::any_of(c->session->clients.begin(), c->session->clients.end(), [](Client* one) { return one->running; });
+        }
+        Client* const c;
+        const bool before;
+    };
     UINT32 padding() {
         if (capturing()) return std::min(stream.recorded(), frames);
         // First what was played: it only grows, up to what was written.
@@ -339,7 +476,8 @@ struct Capture final : Service<IAudioCaptureClient> {
         UINT32 k = packet();
         if (!k) return AUDCLNT_S_BUFFER_EMPTY;
         if (position) *position = client->stream.taken();
-        if (when) *when = now_100ns();
+        // When its first frame was recorded: as long ago as all that waits to be read takes.
+        if (when) *when = now_100ns() - UINT64(client->stream.recorded()) * 10000000 / client->stream.format().rate;
         // A packet that is given back unread comes again.
         if (!kept) kept = client->stream.read(client->piece.data(), k);
         held = kept;
@@ -446,10 +584,30 @@ struct StreamVolume final : Service<IAudioStreamVolume> {
 
 // ---- sessions --------------------------------------------------------------------------------
 
-struct SessionObject final : Object<IAudioSessionControl2, ISimpleAudioVolume, IChannelAudioVolume, IAudioMeterInformation> {
+Session::Told state_of(Session* s) {  // g_sessions_mu held
+    if (sound::AppLevel now; s->pid) {
+        const int state = !look_up(s, now) ? AudioSessionStateExpired : now.running ? AudioSessionStateActive : AudioSessionStateInactive;
+        return {state, s->volume, s->mute};
+    }
+    const bool running = std::any_of(s->clients.begin(), s->clients.end(), [](Client* c) { return c->running; });
+    return {running ? AudioSessionStateActive : AudioSessionStateInactive, s->volume, s->mute};
+}
+
+// Those of a session: it has none, on Windows either.
+struct NoProperties final : Object<IPropertyStore> {
+    void* find(REFIID id) override { return IsEqualIID(id, __uuidof(IPropertyStore)) ? static_cast<IPropertyStore*>(this) : nullptr; }
+    HRESULT STDMETHODCALLTYPE GetCount(DWORD* n) override { return n ? *n = 0, S_OK : E_POINTER; }
+    HRESULT STDMETHODCALLTYPE GetAt(DWORD, PROPERTYKEY*) override { return E_INVALIDARG; }
+    HRESULT STDMETHODCALLTYPE GetValue(REFPROPERTYKEY, PROPVARIANT* v) override { return v ? PropVariantInit(v), S_OK : E_POINTER; }
+    HRESULT STDMETHODCALLTYPE SetValue(REFPROPERTYKEY, REFPROPVARIANT) override { return E_ACCESSDENIED; }
+    HRESULT STDMETHODCALLTYPE Commit() override { return S_OK; }
+};
+
+struct SessionObject final : Object<SessionForMixer, ISimpleAudioVolume, IChannelAudioVolume, IAudioMeterInformation> {
     explicit SessionObject(Session* s) : session(s) {}
     void* find(REFIID id) override {
-        if (IsEqualIID(id, __uuidof(IAudioSessionControl)) || IsEqualIID(id, __uuidof(IAudioSessionControl2))) return static_cast<IAudioSessionControl2*>(this);
+        if (IsEqualIID(id, __uuidof(IAudioSessionControl)) || IsEqualIID(id, __uuidof(IAudioSessionControl2)) || IsEqualIID(id, __uuidof(SessionForMixer)))
+            return static_cast<SessionForMixer*>(this);
         if (IsEqualIID(id, __uuidof(ISimpleAudioVolume))) return static_cast<ISimpleAudioVolume*>(this);
         if (IsEqualIID(id, __uuidof(IChannelAudioVolume))) return static_cast<IChannelAudioVolume*>(this);
         if (IsEqualIID(id, __uuidof(IAudioMeterInformation))) return static_cast<IAudioMeterInformation*>(this);
@@ -462,45 +620,102 @@ struct SessionObject final : Object<IAudioSessionControl2, ISimpleAudioVolume, I
     HRESULT STDMETHODCALLTYPE GetState(AudioSessionState* s) override {
         if (!s) return E_POINTER;
         std::lock_guard lk(g_sessions_mu);
-        *s = std::any_of(session->clients.begin(), session->clients.end(), [](Client* c) { return c->running; }) ? AudioSessionStateActive : AudioSessionStateInactive;
+        *s = static_cast<AudioSessionState>(state_of(session).state);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetDisplayName(LPWSTR* s) override { return give(session->name, s); }
-    HRESULT STDMETHODCALLTYPE SetDisplayName(LPCWSTR s, LPCGUID) override { return session->name = s ? s : L"", S_OK; }
-    HRESULT STDMETHODCALLTYPE GetIconPath(LPWSTR* s) override { return give(session->icon, s); }
-    HRESULT STDMETHODCALLTYPE SetIconPath(LPCWSTR s, LPCGUID) override { return session->icon = s ? s : L"", S_OK; }
-    HRESULT STDMETHODCALLTYPE GetGroupingParam(GUID* g) override { return g ? *g = session->group, S_OK : E_POINTER; }
-    HRESULT STDMETHODCALLTYPE SetGroupingParam(LPCGUID g, LPCGUID) override { return g ? session->group = *g, S_OK : E_POINTER; }
-    HRESULT STDMETHODCALLTYPE RegisterAudioSessionNotification(IAudioSessionEvents* e) override { return e ? S_OK : E_POINTER; }
-    HRESULT STDMETHODCALLTYPE UnregisterAudioSessionNotification(IAudioSessionEvents* e) override { return e ? S_OK : E_POINTER; }
-    HRESULT STDMETHODCALLTYPE GetSessionIdentifier(LPWSTR* s) override { return GetSessionInstanceIdentifier(s); }
-    HRESULT STDMETHODCALLTYPE GetSessionInstanceIdentifier(LPWSTR* s) override {
-        wchar_t id[64], text[200];
-        StringFromGUID2(session->id, id, 64);
-        wsprintfW(text, L"%s|%u%s", kSpeakerId, GetCurrentProcessId(), id);
-        return give(text, s);
+    HRESULT STDMETHODCALLTYPE SetDisplayName(LPCWSTR s, LPCGUID who) override {
+        if (!s) return E_POINTER;
+        session->name = s;
+        tell(session, [&](IAudioSessionEvents* e) { e->OnDisplayNameChanged(s, who); });
+        return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetProcessId(DWORD* pid) override { return pid ? *pid = GetCurrentProcessId(), S_OK : E_POINTER; }
+    HRESULT STDMETHODCALLTYPE GetIconPath(LPWSTR* s) override { return give(session->icon, s); }
+    HRESULT STDMETHODCALLTYPE SetIconPath(LPCWSTR s, LPCGUID who) override {
+        if (!s) return E_POINTER;
+        session->icon = s;
+        tell(session, [&](IAudioSessionEvents* e) { e->OnIconPathChanged(s, who); });
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetGroupingParam(GUID* g) override { return g ? *g = session->group, S_OK : E_POINTER; }
+    HRESULT STDMETHODCALLTYPE SetGroupingParam(LPCGUID g, LPCGUID who) override {
+        if (!g) return E_POINTER;
+        session->group = *g;
+        tell(session, [&](IAudioSessionEvents* e) { e->OnGroupingParamChanged(g, who); });
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE RegisterAudioSessionNotification(IAudioSessionEvents* e) override {
+        if (!e) return E_POINTER;
+        e->AddRef();
+        std::lock_guard lk(g_sessions_mu);
+        session->listeners.push_back(e);
+        if (session->pid) watch();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UnregisterAudioSessionNotification(IAudioSessionEvents* e) override {
+        if (!e) return E_POINTER;
+        {
+            std::lock_guard lk(g_sessions_mu);
+            auto it = std::find(session->listeners.begin(), session->listeners.end(), e);
+            if (it == session->listeners.end()) return S_OK;
+            session->listeners.erase(it);
+        }
+        e->Release();
+        return S_OK;
+    }
+    // The device, the program and the session's id; and for the one that is there now, its process, too.
+    std::wstring identifier() const {
+        wchar_t id[64];
+        StringFromGUID2(session->id, id, 64);
+        return std::wstring(session->recording ? kMicrophoneId : kSpeakerId) + L"|" + (session->pid ? session->file : file_of(GetCurrentProcess())) + L"%b" + id;
+    }
+    DWORD process() const { return session->pid ? session->pid : GetCurrentProcessId(); }
+    HRESULT STDMETHODCALLTYPE GetSessionIdentifier(LPWSTR* s) override { return give(identifier(), s); }
+    HRESULT STDMETHODCALLTYPE GetSessionInstanceIdentifier(LPWSTR* s) override {
+        return give(identifier() + L"|1%b" + std::to_wstring(process()), s);
+    }
+    HRESULT STDMETHODCALLTYPE GetProcessId(DWORD* pid) override { return pid ? *pid = process(), S_OK : E_POINTER; }
     HRESULT STDMETHODCALLTYPE IsSystemSoundsSession() override { return S_FALSE; }
     HRESULT STDMETHODCALLTYPE SetDuckingPreference(WINBOOL) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Unknown17() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown18() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown22() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown23() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown24() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown25() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Zero(DWORD* z) override { return z ? *z = 0, S_OK : E_POINTER; }
+    HRESULT STDMETHODCALLTYPE Volume(float* v) override { return GetMasterVolume(v); }
+    HRESULT STDMETHODCALLTYPE Properties(IPropertyStore** s) override { return s ? *s = new NoProperties, S_OK : E_POINTER; }
 
     void changed() {
         std::lock_guard lk(g_sessions_mu);
+        if (session->pid) program_gain(session->pid, session->mute ? 0 : session->volume);
         for (Client* c : session->clients) c->set_gain();
     }
-    HRESULT STDMETHODCALLTYPE SetMasterVolume(float v, LPCGUID) override {
+    void heard(LPCGUID who) {
+        session->told.volume = session->volume, session->told.mute = session->mute;
+        tell(session, [&](IAudioSessionEvents* e) { e->OnSimpleVolumeChanged(session->volume, session->mute, who); });
+    }
+    HRESULT STDMETHODCALLTYPE SetMasterVolume(float v, LPCGUID who) override {
         if (!(v >= 0 && v <= 1)) return E_INVALIDARG;
         session->volume = v;
         changed();
+        heard(who);
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetMasterVolume(float* v) override { return v ? *v = session->volume, S_OK : E_POINTER; }
-    HRESULT STDMETHODCALLTYPE SetMute(const WINBOOL m, LPCGUID) override {
+    HRESULT STDMETHODCALLTYPE GetMasterVolume(float* v) override { return v ? refresh(), *v = session->volume, S_OK : E_POINTER; }
+    HRESULT STDMETHODCALLTYPE SetMute(const WINBOOL m, LPCGUID who) override {
         session->mute = m;
         changed();
+        heard(who);
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetMute(WINBOOL* m) override { return m ? *m = session->mute, S_OK : E_POINTER; }
+    HRESULT STDMETHODCALLTYPE GetMute(WINBOOL* m) override { return m ? refresh(), *m = session->mute, S_OK : E_POINTER; }
+    static void watch();
+    void refresh() {
+        std::lock_guard lk(g_sessions_mu);
+        if (sound::AppLevel now; session->pid) look_up(session, now);
+    }
 
     HRESULT STDMETHODCALLTYPE GetChannelCount(UINT32* n) override { return n ? *n = 2, S_OK : E_POINTER; }
     HRESULT STDMETHODCALLTYPE SetChannelVolume(UINT32 c, const float v, LPCGUID) override {
@@ -531,8 +746,10 @@ struct SessionObject final : Object<IAudioSessionControl2, ISimpleAudioVolume, I
     HRESULT STDMETHODCALLTYPE GetChannelsPeakValues(UINT32 n, float* v) override {
         if (!v) return E_POINTER;
         std::lock_guard lk(g_sessions_mu);
+        sound::AppLevel now{};
+        if (session->pid && !look_up(session, now)) now.peak = 0;
         for (UINT32 c = 0; c < n; ++c) {
-            v[c] = 0;
+            v[c] = now.running ? now.peak : 0;
             if (c < 2)
                 for (Client* one : session->clients) v[c] = std::max(v[c], one->stream.peak(static_cast<int>(c)));
         }
@@ -545,9 +762,12 @@ struct SessionObject final : Object<IAudioSessionControl2, ISimpleAudioVolume, I
 };
 
 struct SessionList final : Object<IAudioSessionEnumerator> {
-    SessionList() {
+    explicit SessionList(bool recording) {
         std::lock_guard lk(g_sessions_mu);
-        all = g_sessions;
+        for (Session* s : g_sessions)
+            if (!s->pid && s->recording == recording) all.push_back(s);
+        if (!recording)
+            for (Session* s : others()) all.push_back(s);
     }
     void* find(REFIID id) override { return IsEqualIID(id, __uuidof(IAudioSessionEnumerator)) ? static_cast<IAudioSessionEnumerator*>(this) : nullptr; }
     HRESULT STDMETHODCALLTYPE GetCount(int* n) override { return n ? *n = static_cast<int>(all.size()), S_OK : E_POINTER; }
@@ -560,21 +780,101 @@ struct SessionList final : Object<IAudioSessionEnumerator> {
     std::vector<Session*> all;
 };
 
+// Tells of sessions that come, and how those of other programs change. It looks for that as long as somebody listens.
+struct Watch {
+    struct Listener {
+        IAudioSessionNotification* to;
+        bool recording;
+    };
+    static inline std::vector<Listener> listeners;
+    static inline bool runs = false;
+
+    static void begin() {  // g_sessions_mu held
+        if (runs) return;
+        others();
+        for (Session* s : g_sessions) s->told = state_of(s);
+        HMODULE self;  // stays loaded until the thread ends
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&run), &self)) return;
+        if (HANDLE thread = CreateThread(nullptr, 0, run, self, 0, nullptr)) runs = true, CloseHandle(thread);
+        else FreeLibrary(self);
+    }
+    static DWORD WINAPI run(void* self) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        while (look()) Sleep(200);
+        CoUninitialize();
+        FreeLibraryAndExitThread(static_cast<HMODULE>(self), 0);
+    }
+    static bool look() {
+        std::vector<Session*> all;
+        {
+            std::lock_guard lk(g_sessions_mu);
+            if (listeners.empty() && std::none_of(g_sessions.begin(), g_sessions.end(), [](Session* s) { return s->pid && !s->listeners.empty(); }))
+                return runs = false;
+            others();
+            all = g_sessions;
+        }
+        for (Session* s : all) {
+            std::vector<Listener> to;
+            Session::Told before, now;
+            {
+                std::lock_guard lk(g_sessions_mu);
+                before = s->told, now = s->told = state_of(s);
+                if (before.state < 0 || (before.state == AudioSessionStateExpired && now.state != before.state)) to = listeners;
+                for (auto& l : to) l.to->AddRef();
+            }
+            for (auto& l : to) {
+                if (l.recording == s->recording) {
+                    auto* o = new SessionObject(s);
+                    l.to->OnSessionCreated(o);
+                    o->Release();
+                }
+                l.to->Release();
+            }
+            if (!s->pid || before.state < 0) continue;  // this program's own tell of themselves
+            if (now.state != before.state) tell(s, [&](IAudioSessionEvents* e) { e->OnStateChanged(static_cast<AudioSessionState>(now.state)); });
+            if (now.volume != before.volume || now.mute != before.mute)
+                tell(s, [&](IAudioSessionEvents* e) { e->OnSimpleVolumeChanged(now.volume, now.mute, &kNoGuid); });
+        }
+        return true;
+    }
+};
+
+void SessionObject::watch() { Watch::begin(); }
+
 struct SessionManager final : Object<IAudioSessionManager2> {
+    explicit SessionManager(bool recording) : recording(recording) {}
     void* find(REFIID id) override {
         return IsEqualIID(id, __uuidof(IAudioSessionManager)) || IsEqualIID(id, __uuidof(IAudioSessionManager2)) ? static_cast<IAudioSessionManager2*>(this) : nullptr;
     }
     HRESULT STDMETHODCALLTYPE GetAudioSessionControl(LPCGUID id, DWORD, IAudioSessionControl** out) override {
-        return out ? *out = new SessionObject(session_of(id)), S_OK : E_POINTER;
+        return out ? *out = new SessionObject(session_of(id, recording)), S_OK : E_POINTER;
     }
     HRESULT STDMETHODCALLTYPE GetSimpleAudioVolume(LPCGUID id, DWORD, ISimpleAudioVolume** out) override {
-        return out ? *out = new SessionObject(session_of(id)), S_OK : E_POINTER;
+        return out ? *out = new SessionObject(session_of(id, recording)), S_OK : E_POINTER;
     }
-    HRESULT STDMETHODCALLTYPE GetSessionEnumerator(IAudioSessionEnumerator** out) override { return out ? *out = new SessionList, S_OK : E_POINTER; }
-    HRESULT STDMETHODCALLTYPE RegisterSessionNotification(IAudioSessionNotification*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE UnregisterSessionNotification(IAudioSessionNotification*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetSessionEnumerator(IAudioSessionEnumerator** out) override { return out ? *out = new SessionList(recording), S_OK : E_POINTER; }
+    HRESULT STDMETHODCALLTYPE RegisterSessionNotification(IAudioSessionNotification* to) override {
+        if (!to) return E_POINTER;
+        to->AddRef();
+        std::lock_guard lk(g_sessions_mu);
+        Watch::listeners.push_back({to, recording});
+        Watch::begin();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UnregisterSessionNotification(IAudioSessionNotification* to) override {
+        if (!to) return E_POINTER;
+        {
+            std::lock_guard lk(g_sessions_mu);
+            auto it = std::find_if(Watch::listeners.begin(), Watch::listeners.end(), [&](auto& l) { return l.to == to && l.recording == recording; });
+            if (it == Watch::listeners.end()) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+            Watch::listeners.erase(it);
+        }
+        to->Release();
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE RegisterDuckNotification(LPCWSTR, IAudioVolumeDuckNotification*) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE UnregisterDuckNotification(IAudioVolumeDuckNotification*) override { return S_OK; }
+    const bool recording;
 };
 
 template <typename T>
@@ -687,6 +987,7 @@ struct Properties final : Object<IPropertyStore> {
         static const PROPERTYKEY all[] = {
             PKEY_Device_FriendlyName, PKEY_Device_DeviceDesc, PKEY_DeviceInterface_FriendlyName, PKEY_AudioEngine_DeviceFormat,
             PKEY_AudioEngine_OEMFormat, PKEY_AudioEndpoint_FormFactor, PKEY_AudioEndpoint_GUID, PKEY_AudioEndpoint_PhysicalSpeakers,
+            PKEY_AudioEndpoint_JackSubType, PKEY_AudioEndpoint_Supports_EventDriven_Mode, PKEY_Device_EnumeratorName, PKEY_Device_InstanceId,
         };
         n = sizeof all / sizeof all[0];
         return all;
@@ -723,6 +1024,10 @@ struct Properties final : Object<IPropertyStore> {
         if (is(PKEY_AudioEndpoint_FormFactor)) return number(recording ? Microphone : Speakers);
         if (is(PKEY_AudioEndpoint_PhysicalSpeakers)) return number(SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT);
         if (is(PKEY_AudioEndpoint_GUID)) return text((recording ? kMicrophoneId : kSpeakerId) + 17);
+        if (is(PKEY_AudioEndpoint_JackSubType)) return text(recording ? L"{DFF21BE1-F70F-11D0-B917-00A0C9223196}" : L"{DFF21CE1-F70F-11D0-B917-00A0C9223196}");
+        if (is(PKEY_AudioEndpoint_Supports_EventDriven_Mode)) return number(1);
+        if (is(PKEY_Device_EnumeratorName)) return text(L"ROOT");  // as sound cards that are only software
+        if (is(PKEY_Device_InstanceId)) return text((std::wstring(L"SWD\\MMDEVAPI\\") + (recording ? kMicrophoneId : kSpeakerId)).c_str());
         if (is(PKEY_AudioEngine_DeviceFormat) || is(PKEY_AudioEngine_OEMFormat)) {
             WAVEFORMATEX* f;
             if (HRESULT hr = copy_mix_format(&f); FAILED(hr)) return hr;
@@ -731,6 +1036,9 @@ struct Properties final : Object<IPropertyStore> {
             v->blob.pBlobData = reinterpret_cast<BYTE*>(f);
             return S_OK;
         }
+        // PKEY_DeviceClass_IconPath. Without one, the volume mixer says that no audio device is installed.
+        if (is({{0x259abffc, 0x50a7, 0x47ce, {0xaf, 0x08, 0x68, 0xc9, 0xa7, 0xd7, 0x33, 0x66}}, 12}))
+            return text(recording ? L"%windir%\\system32\\mmres.dll,-3014" : L"%windir%\\system32\\mmres.dll,-3010");
         return S_OK;  // empty
     }
     HRESULT STDMETHODCALLTYPE SetValue(REFPROPERTYKEY, REFPROPVARIANT) override { return E_ACCESSDENIED; }
@@ -738,11 +1046,12 @@ struct Properties final : Object<IPropertyStore> {
     const bool recording;
 };
 
-struct Device final : Object<IMMDevice, IMMEndpoint> {
+struct Device final : Object<IMMDevice, IMMEndpoint, DeviceForSettings> {
     explicit Device(bool recording) : recording(recording) {}
     void* find(REFIID id) override {
         if (IsEqualIID(id, __uuidof(IMMDevice))) return static_cast<IMMDevice*>(this);
         if (IsEqualIID(id, __uuidof(IMMEndpoint))) return static_cast<IMMEndpoint*>(this);
+        if (IsEqualIID(id, __uuidof(DeviceForSettings))) return static_cast<DeviceForSettings*>(this);
         return nullptr;
     }
     HRESULT STDMETHODCALLTYPE Activate(REFIID id, DWORD, PROPVARIANT*, void** out) override {
@@ -752,7 +1061,7 @@ struct Device final : Object<IMMDevice, IMMEndpoint> {
             return hand_out(new Client(recording), id, out);
         if (IsEqualIID(id, __uuidof(IAudioEndpointVolume)) || IsEqualIID(id, __uuidof(IAudioEndpointVolumeEx)) || IsEqualIID(id, __uuidof(IAudioMeterInformation)))
             return hand_out(new EndpointVolume(recording), id, out);
-        if (IsEqualIID(id, __uuidof(IAudioSessionManager)) || IsEqualIID(id, __uuidof(IAudioSessionManager2))) return hand_out(new SessionManager, id, out);
+        if (IsEqualIID(id, __uuidof(IAudioSessionManager)) || IsEqualIID(id, __uuidof(IAudioSessionManager2))) return hand_out(new SessionManager(recording), id, out);
         return E_NOINTERFACE;
     }
     HRESULT STDMETHODCALLTYPE OpenPropertyStore(DWORD, IPropertyStore** out) override { return out ? *out = new Properties(recording), S_OK : E_POINTER; }
@@ -762,6 +1071,19 @@ struct Device final : Object<IMMDevice, IMMEndpoint> {
     }
     HRESULT STDMETHODCALLTYPE GetState(DWORD* s) override { return s ? *s = DEVICE_STATE_ACTIVE, S_OK : E_POINTER; }
     HRESULT STDMETHODCALLTYPE GetDataFlow(EDataFlow* f) override { return f ? *f = recording ? eCapture : eRender, S_OK : E_POINTER; }
+    HRESULT STDMETHODCALLTYPE State(DWORD* s) override { return GetState(s); }
+    HRESULT STDMETHODCALLTYPE Zero(DWORD* z) override { return z ? *z = 0, S_OK : E_POINTER; }
+    HRESULT STDMETHODCALLTYPE Unknown3() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown5() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown6() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown7() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown9() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown10() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown11() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown12() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown13() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown14() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Unknown15() override { return E_NOTIMPL; }
     const bool recording;
 };
 
@@ -778,12 +1100,17 @@ struct Collection final : Object<IMMDeviceCollection> {
     std::vector<bool> devices;  // whether each records
 };
 
-struct Enumerator final : Object<IMMDeviceEnumerator> {
-    void* find(REFIID id) override { return IsEqualIID(id, __uuidof(IMMDeviceEnumerator)) ? static_cast<IMMDeviceEnumerator*>(this) : nullptr; }
+struct Enumerator final : Object<IMMDeviceEnumerator, IMMDeviceEnumeratorPrivate> {
+    void* find(REFIID id) override {
+        if (IsEqualIID(id, __uuidof(IMMDeviceEnumerator))) return static_cast<IMMDeviceEnumerator*>(this);
+        if (IsEqualIID(id, __uuidof(IMMDeviceEnumeratorPrivate))) return static_cast<IMMDeviceEnumeratorPrivate*>(this);
+        return nullptr;
+    }
     HRESULT STDMETHODCALLTYPE EnumAudioEndpoints(EDataFlow flow, DWORD states, IMMDeviceCollection** out) override {
         if (!out) return E_POINTER;
         *out = nullptr;
-        if (flow > eAll || !states || states & ~DEVICE_STATEMASK_ALL) return E_INVALIDARG;
+        // The highest four bits are not in the headers. Windows takes them, and its sound settings ask with one.
+        if (flow > eAll || !states || states & ~(DEVICE_STATEMASK_ALL | 0xF0000000u)) return E_INVALIDARG;
         auto* c = new Collection;
         if (states & DEVICE_STATE_ACTIVE) {
             if (flow != eCapture) c->devices.push_back(false);
@@ -810,6 +1137,39 @@ struct Enumerator final : Object<IMMDeviceEnumerator> {
     // The devices never change; what Android plays on is Android's business.
     HRESULT STDMETHODCALLTYPE RegisterEndpointNotificationCallback(IMMNotificationClient* c) override { return c ? S_OK : E_POINTER; }
     HRESULT STDMETHODCALLTYPE UnregisterEndpointNotificationCallback(IMMNotificationClient* c) override { return c ? S_OK : E_POINTER; }
+    HRESULT STDMETHODCALLTYPE EnumDevnodes(const GUID* arg0, void** out) override {
+        if (out) *out = nullptr;
+        if (!arg0 || !out) return E_POINTER;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE EnumDeviceInterfaces(REFGUID category, IMMDeviceCollection** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (IsEqualGUID(category, kNoGuid)) return E_INVALIDARG;
+        *out = new Collection;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDeviceInterfaceFromPnpId(LPCWSTR pnp_id, void** out) override {
+        if (out) *out = nullptr;
+        if (!pnp_id || !out) return E_POINTER;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE RegisterPnpHandleNotificationCallback(void* arg0, void* arg1) override {
+        return (!arg0 || !arg1) ? E_POINTER : E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE UnregisterPnpHandleNotificationCallback(void* arg0, void* arg1) override {
+        return (!arg0 || !arg1) ? E_POINTER : E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE GetDevnodeFromDeviceInstanceId(LPCWSTR instance_id, void** out) override {
+        if (out) *out = nullptr;
+        if (!instance_id || !out) return E_POINTER;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE EnumDeviceInterfaces2(REFGUID, DWORD, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        return E_NOTIMPL;
+    }
 };
 
 struct Factory final : Object<IClassFactory> {

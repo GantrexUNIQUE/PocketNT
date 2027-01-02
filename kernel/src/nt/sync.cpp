@@ -185,6 +185,7 @@ NTSTATUS close_handle(u64 h, bool moved) {
     // What waits on the file ends now: once this returns, the program may use the memory for something else.
     if (e.obj && e.obj->type == ObjType::File && static_cast<File*>(e.obj.get())->sock && !handles().holds(e.obj.get()))
         afd_close(std::static_pointer_cast<File>(e.obj), moved);
+    if (e.obj && e.obj->type == ObjType::IoCompletion) iocp_closed(e.obj.get());
     return s;
 }
 
@@ -367,6 +368,26 @@ static std::shared_ptr<Object> wait_object(u64 h, NTSTATUS& s) {
     return o;
 }
 
+// Whether a wait ends now, and with what. It may give the lock up then.
+static std::optional<NTSTATUS> look(Call& c, std::unique_lock<std::mutex>& lk, Waiter& waiter, bool alertable) {
+    Thread* me = c.th;
+    if (me && ends_in_call(*me)) return st::THREAD_IS_TERMINATING;
+    if (alertable && me && !me->apcs.empty()) {
+        if (waiter.give_up()) return waiter.result;
+        waiter.leave();
+        lk.unlock();
+        if (deliver_apc(c.uc, st::USER_APC)) c.replaced = true;
+        return st::USER_APC;
+    }
+    if (alertable && me && me->alerted) {
+        if (waiter.give_up()) return waiter.result;
+        me->alerted = false;
+        return st::ALERTED;
+    }
+    if (waiter.take()) return waiter.result;
+    return std::nullopt;
+}
+
 static NTSTATUS wait_objects(Call& c, const std::vector<std::shared_ptr<Object>>& objs, bool all, bool alertable,
                              u64 timeout_ptr, bool poll = false) {
     Clock::time_point deadline;
@@ -383,27 +404,44 @@ static NTSTATUS wait_objects(Call& c, const std::vector<std::shared_ptr<Object>>
     waiter.all = all;
     waiter.thread = me;
     for (;;) {
-        if (me && ends_in_call(*me)) return st::THREAD_IS_TERMINATING;
-        if (alertable && me && !me->apcs.empty()) {
-            waiter.leave();
-            lk.unlock();
-            if (deliver_apc(c.uc, st::USER_APC)) c.replaced = true;
-            return st::USER_APC;
-        }
-        if (alertable && me && me->alerted) {
-            me->alerted = false;
-            return st::ALERTED;
-        }
-        NTSTATUS result;
-        if (take_signaled(objs, all, me, result)) return result;
+        if (auto end = look(c, lk, waiter, alertable)) return *end;
         if (timed) {
-            if (Clock::now() >= deadline) return st::TIMEOUT;
+            if (Clock::now() >= deadline) return waiter.give_up() ? waiter.result : st::TIMEOUT;
             waiter.wait(lk, &deadline);
         } else {
             waiter.wait(lk);
         }
         if (waiter.taken) return waiter.result;
     }
+}
+
+MessageWait::MessageWait(Call& c, const std::vector<std::shared_ptr<Object>>& objects, std::atomic<u32>* seq) {
+    waiter.objects = &objects;
+    waiter.takes = true;
+    waiter.thread = c.th;
+    waiter.seq = seq;
+}
+
+MessageWait::~MessageWait() {
+    std::lock_guard lk(wait_mutex());
+    waiter.leave();
+}
+
+NTSTATUS MessageWait::poll(Call& c, bool alertable) {
+    std::unique_lock lk(wait_mutex());
+    if (auto end = look(c, lk, waiter, alertable)) {
+        if (lk.owns_lock()) waiter.leave();
+        return *end;
+    }
+    if (!waiter.listed) waiter.join();
+    return waiter.taken ? waiter.result : st::TIMEOUT;
+}
+
+NTSTATUS MessageWait::end(NTSTATUS other) {
+    std::lock_guard lk(wait_mutex());
+    if (waiter.give_up()) return waiter.result;
+    waiter.leave();  // now, and not when this goes: what is signaled in between would come here, and nobody would hear of it
+    return other;
 }
 
 bool resolve_wait_objects(const u64* hs, u32 n, std::vector<std::shared_ptr<Object>>& out) {
@@ -654,7 +692,23 @@ NTSYS(NtDuplicateObject) {
         if (access & ~generic_rights(e.access, kSectionRights) & ~obj->grantable & 0xFFFF) return st::ACCESS_DENIED;
     }
     NTSTATUS result = st::SUCCESS;
-    if (dst_proc) {
+    if (obj->type == ObjType::Composition && !(options & DUPLICATE_SAME_ACCESS)) {
+        // A sink maps generic read/write/execute to READ_CONTROL + 1/2/0.
+        // A native object DACL can authorize a fresh grant even from a limited
+        // handle. We do not have such a validated DACL: never grant more
+        // access than the source held. These are the observed desktop forms.
+        constexpr u32 generic_r = 0x80000000u, generic_w = 0x40000000u, generic_x = 0x20000000u;
+        constexpr u32 maximum = 0x02000000u, read_control = 0x20000u, specific = 3u;
+        if (access & ~(generic_r | generic_w | generic_x | maximum | read_control | specific | 4u))
+            result = st::ACCESS_DENIED;
+        u32 granted = access & (specific | read_control);
+        if (access & generic_r) granted |= read_control | 1u;
+        if (access & generic_w) granted |= read_control | 2u;
+        if (access & generic_x) granted |= read_control;
+        if (granted & ~(e.access & obj->grantable)) result = st::ACCESS_DENIED;
+        access = granted;
+    }
+    if (nt_success(result) && dst_proc) {
         ke::Message q, a;
         SpecHandle h;
         h.access = access;
@@ -669,7 +723,7 @@ NTSYS(NtDuplicateObject) {
             else result = a.status;
             if (nt_success(result) && out) *gp<u64>(out) = a.a[0];
         }
-    } else if (out) {
+    } else if (nt_success(result) && out) {
         put_word(out, handles().insert(obj, access, c.arg32(5)));
     }
     if ((options & DUPLICATE_CLOSE_SOURCE) && !src_proc) close_handle(src, dst_proc != nullptr);
@@ -733,7 +787,15 @@ NTSYS(NtQueryObject) {
         }
         case 2: {  // ObjectTypeInformation: a UNICODE_STRING name then fixed fields
             std::u16string tn = widen(type_name(obj->type));
-            return put_name(tn, 0x58);
+            const NTSTATUS s = put_name(tn, 0x58);
+            if (!nt_success(s)) return s;
+            // TotalNumberOfObjects and TotalNumberOfHandles. Programs make an object and look whether it is counted (#1387). An object
+            // that another process has a handle to, too, counts once for each.
+            const auto [mine, objects] = handles().count_of(obj->type);
+            const u32 others = ke::handles_elsewhere(obj->type);
+            *gp<u32>(buf + 0x10) = std::max(1u, objects + others);
+            *gp<u32>(buf + 0x14) = mine + others;
+            return s;
         }
         case 4: {  // ObjectHandleFlagInformation
             if (ret) *ret = 2;

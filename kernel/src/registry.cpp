@@ -30,6 +30,7 @@
 
 #include "boot.hpp"
 #include "hardware.hpp"
+#include "hive_cell.hpp"
 #include "hostgpu.hpp"
 #include "hostinfo.hpp"
 #include "log.hpp"
@@ -40,6 +41,8 @@
 #include "win32k/session.hpp"
 
 namespace pn {
+
+namespace win32k { bool touch_screen(); }  // touch.cpp
 
 // ---- hive files ------------------------------------------------------------------------------
 //
@@ -81,13 +84,7 @@ public:
 
     // The cell's data (after the size field) and its usable length, or nullptr when out of range.
     const u8* cell(u32 off, u32* len = nullptr) const {
-        u64 at = 0x1000ull + off;
-        if (off == 0xFFFFFFFF || at + 4 > size_) return nullptr;
-        int32_t sz = static_cast<int32_t>(u32at(at));
-        u32 n = static_cast<u32>(sz < 0 ? -sz : sz);
-        if (n < 4 || at + n > size_) return nullptr;
-        if (len) *len = n - 4;
-        return base_ + at + 4;
+        return hive_cell(base_, size_, off, len);
     }
 
     bool big_data() const { return minor_ >= 4; }
@@ -602,8 +599,9 @@ void compact_journal(const std::string& path, const std::u16string& user_sid) {
     auto num = [&](size_t at) { return rd<u32>(in.data(), static_cast<u32>(at)); };
     // Compact earlier so child processes do not replay thousands of stale journal records on startup.
     const bool with_later = num(0) == kCompacted && num(16) == 4 && num(20) == 2;  // 1 up to 0.2.12
-    // Every process reads what has been added since, so of a large one (Office, Visual Studio) it may not be as much again.
-    if (with_later && got < num(4) + std::min<u64>(num(4), 16u << 20) + (64u << 10)) return;
+    // Every process reads what has been added since, and where that deletes a key whose records wait, those as well: 15 MB in which
+    // Office took back what it had written made each start of a program 1.7 s longer.
+    if (with_later && got < num(4) + std::min<u64>(num(4), 2u << 20) + (64u << 10)) return;
     if (!with_later && got < (64u << 10)) return;
 
     struct Record {
@@ -1083,6 +1081,24 @@ static void set_dword(RegNode& n, const char16_t* name, u32 value) {
     n.values.push_back({name, reg::REG_DWORD, std::vector<u8>(p, p + 4)});
 }
 
+// Has the service start when somebody looks for this interface, and who looks wait until it is there (nt/triggers.cpp).
+static void start_for_interface(RegNode& n, std::u16string_view interface) {
+    auto triggers = make_node(u"TriggerInfo", false), t = make_node(u"0", false);
+    set_dword(*t, u"Type", 6);       // SERVICE_TRIGGER_TYPE_NETWORK_ENDPOINT
+    set_dword(*t, u"Action", 1);     // SERVICE_TRIGGER_ACTION_SERVICE_START
+    set_dword(*t, u"DataType0", 2);  // SERVICE_TRIGGER_DATA_TYPE_STRING
+    Guid kind;
+    parse_guid("{bc90d167-9470-4139-a9ba-be0bbbf5b74d}", kind);  // RPC_INTERFACE_EVENT_GUID
+    auto* g = reinterpret_cast<const u8*>(kind.data());
+    t->values.push_back({u"Guid", reg::REG_BINARY, std::vector<u8>(g, g + sizeof kind)});
+    auto* p = reinterpret_cast<const u8*>(interface.data());
+    std::vector<u8> text(p, p + interface.size() * 2);
+    text.resize(text.size() + 2);
+    t->values.push_back({u"Data0", reg::REG_BINARY, std::move(text)});
+    insert_kid(*triggers, std::move(t));
+    insert_kid(n, std::move(triggers));
+}
+
 // What the user chose: POCKETNT_SERVICES=NAME=start,NAME=start... with 2 at the start, 3 when a program wants it, 4 never.
 static const std::unordered_map<std::u16string, u32>& chosen_services() {
     static const auto& all = *[] {
@@ -1112,6 +1128,7 @@ static const std::map<std::u16string, std::u16string>& regrouped() {
         {u"SSDPSRV", u"LocalService"}, {u"NETPROFM", u"LocalService"}, {u"WINHTTPAUTOPROXYSVC", u"LocalService"},
         {u"CRYPTSVC", u"LocalService"}, {u"ZTHELPER", u"LocalService"}, {u"TIMEBROKERSVC", u"LocalService"},
         {u"PROFSVC", u"netsvcs"}, {u"CAMSVC", u"netsvcs"},
+        {u"AUDIOSRV", u"LocalService"}, {u"AUDIOENDPOINTBUILDER", u"LocalService"},  // ours, which only say that they run (fix_audio_service)
         {u"STATEREPOSITORY", u"netsvcs"}, {u"APPXSVC", u"netsvcs"}, {u"CLIPSVC", u"netsvcs"}};
     return groups;
 }
@@ -1156,7 +1173,7 @@ static void strip_builtin_dependencies(std::vector<u8>& data) {
 
 static const std::unordered_set<std::u16string>& automatic_services() {
     static const std::unordered_set<std::u16string> automatic = {u"RPCSS", u"RPCEPTMAPPER", u"DCOMLAUNCH", u"POWER",
-                                                                 u"DNSCACHE", u"NSI", u"LSM"};
+                                                                 u"DNSCACHE", u"NSI", u"LSM", u"AUDIOSRV", u"AUDIOENDPOINTBUILDER"};
     return automatic;
 }
 
@@ -1181,6 +1198,17 @@ static u32 clamped_service_start(const RegNode& n, u32 value) {
     if (name == u"KEYISO") return 2;  // SERVICE_AUTO_START
     if (value <= 2 && !automatic_services().count(name)) return 3;  // SERVICE_DEMAND_START
     return value;
+}
+
+// Windows' audio services need the driver of a sound card. Programs do without them (driver/audio), but some ask whether they run.
+static void fix_audio_service(RegNode& n) {
+    const std::u16string service = upcase(n.parent->name), path = u"%SystemRoot%\\System32\\pntaudio.dll";
+    if (service != u"AUDIOSRV" && service != u"AUDIOENDPOINTBUILDER") return;
+    for (auto& v : n.values) {
+        if (upcase(v.name) != u"SERVICEDLL") continue;
+        auto* p = reinterpret_cast<const u8*>(path.c_str());
+        v.data.assign(p, p + (path.size() + 1) * 2);
+    }
 }
 
 static void fix_service(RegNode& n) {
@@ -1222,9 +1250,11 @@ static void fix_service(RegNode& n) {
         strip_builtin_dependencies(v.data);
         // These end without the resource policies and the events that others give out, which always run on Windows or start when
         // somebody looks for their interface. Here they run only when they are needed.
+        // The Task Scheduler asks the User Manager who is logged on before it starts a task of the user; as a service it is not
+        // the one that starts it (alpc_user_manager), and the task never ran (0x41303).
         const std::u16string who = upcase(n.name);
         const std::u16string_view more = who == u"BITS"       ? std::u16string_view(u"BrokerInfrastructure\0UserManager\0", 33)
-                                         : who == u"SCHEDULE" ? std::u16string_view(u"BrokerInfrastructure\0SystemEventsBroker\0TimeBrokerSvc\0", 54)
+                                         : who == u"SCHEDULE" ? std::u16string_view(u"BrokerInfrastructure\0SystemEventsBroker\0TimeBrokerSvc\0UserManager\0", 66)
                                                               : std::u16string_view();
         auto* p = reinterpret_cast<const u8*>(more.data());
         v.data.insert(v.data.begin(), p, p + more.size() * 2);
@@ -1232,6 +1262,9 @@ static void fix_service(RegNode& n) {
     // Without its triggers a service no longer starts because of a device, a network, a policy... Those of the one that
     // adds packages of drivers stay: it ends when it had nothing to do for some minutes, and starts again by them (nt/triggers.cpp).
     if (upcase(n.name) != u"DEVICEINSTALL") erase_kids_named(n, u"TRIGGERINFO");
+    // Windows' firewall runs from the start there. Here it starts when a program wants it, and the first that did was told that nobody
+    // has its interface: the service runs a moment before it has one.
+    if (upcase(n.name) == u"MPSSVC") start_for_interface(n, u"2fb92682-6599-42dc-ae13-bd2ca89bd11c");
     u32 value;
     std::memcpy(&value, start->data.data(), 4);
     value = clamped_service_start(n, value);
@@ -1244,11 +1277,20 @@ static void fix_service(RegNode& n) {
 }
 
 // What programs scroll with: Windows' own hears from the window manager where it is, ours (driver/ui) does without.
-static void fix_tracker(RegNode& n) {
+// And with what they record the screen: Windows' own has the window manager and a service do it, ours (driver/capture) reads the pictures itself.
+static const char16_t* own_class(const std::u16string& name) {
+    if (name.size() < 40) return nullptr;  // most are
+    if (same_name(name, u"Windows.UI.Composition.Interactions.InteractionTracker")) return u"pntui.dll";
+    for (const char16_t* n : {u"Windows.Graphics.Capture.GraphicsCaptureSession", u"Windows.Graphics.Capture.GraphicsCaptureItem",
+                              u"Windows.Graphics.Capture.Direct3D11CaptureFramePool", u"Windows.Graphics.Capture.GraphicsCaptureAccess"})
+        if (same_name(name, n)) return u"pntcapture.dll";
+    return nullptr;
+}
+static void fix_class(RegNode& n, const char16_t* library) {
     for (auto& v : n.values) {
         if (upcase(v.name) != u"DLLPATH") continue;
         std::u16string path(reinterpret_cast<const char16_t*>(v.data.data()), v.data.size() / 2);
-        path = path.substr(0, path.rfind(u'\\') + 1) + u"pntui.dll" + u'\0';
+        path = path.substr(0, path.rfind(u'\\') + 1) + library + u'\0';
         auto* p = reinterpret_cast<const u8*>(path.data());
         v.data.assign(p, p + path.size() * 2);
     }
@@ -1420,6 +1462,7 @@ static void load_hive(RegNode& n) {
     }
     if (is_service_node(n))
         fix_service(n);
+    if (n.parent && is_service_node(*n.parent) && upcase(n.name) == u"PARAMETERS") fix_audio_service(n);
     add_devices(n);
     if (n.parent && upcase(n.name) == u"CONTROL" && upcase(n.parent->name).compare(0, 10, u"CONTROLSET") == 0) {
         set_dword(n, u"AutostartDelay", 1);  // seconds, for services with DelayedAutostart
@@ -1444,7 +1487,7 @@ static void load_hive(RegNode& n) {
             }
         }
     }
-    if (same_name(n.name, u"Windows.UI.Composition.Interactions.InteractionTracker")) fix_tracker(n);
+    if (const char16_t* library = own_class(n.name)) fix_class(n, library);
     if (flags & nk::SymLink) {
         for (auto& v : n.values) {
             if (upcase(v.name) == u"SYMBOLICLINKVALUE" && v.type == reg::REG_LINK) {
@@ -1596,6 +1639,23 @@ static void fix_software_classes() {
     // name of the type.
     RegNode* classes = machine;
     for (const char16_t* k : {u"SOFTWARE", u"Classes"}) classes = &ensure(*classes, k, false);
+
+    // COM's "treat as" alias from DirectShow's legacy "MPEG Video Decoder"
+    // class to the inbox DTV-DVD decoder. Both take MPEG-1 packet/payload
+    // input; the DTV-DVD decoder also handles MPEG-2. The H.264 class in the
+    // same module is still served by pntvideo.
+    auto use_mpeg_decoder = [](RegNode& root, const char16_t* directory) {
+        ResolvedPath file;
+        if (!nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\" + std::u16string(directory) + u"\\pntmpeg.dll", file)) ||
+            !file.exists) return;
+        RegNode* clsid = reg_child(root, u"CLSID");
+        RegNode* legacy = clsid ? reg_child(*clsid, u"{FEB50740-7BEF-11CE-9BD9-0000E202599C}") : nullptr;
+        if (!legacy) return;
+        RegNode& treat_as = ensure(*legacy, u"TreatAs", false);
+        set_sz(treat_as, u"", u"{212690FB-83E5-4526-8FD7-74478B7939CD}");
+    };
+    use_mpeg_decoder(*classes, u"System32");
+    if (RegNode* wow = reg_child(*classes, u"Wow6432Node")) use_mpeg_decoder(*wow, u"SysWOW64");
     RegNode& fresh = ensure(ensure(*classes, u".txt", false), u"ShellNew", false);
     set_sz(fresh, u"ItemName", u"@%SystemRoot%\\system32\\notepad.exe,-470", reg::REG_EXPAND_SZ);
     set_sz(fresh, u"NullFile", u"");
@@ -2285,6 +2345,13 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     for (const char16_t* k : {u"SOFTWARE", u"Microsoft", u"Windows", u"CurrentVersion", u"Setup", u"State"}) state = &ensure(*state, k, false);
     set_sz(*state, u"ImageState", u"IMAGE_STATE_COMPLETE");
 
+    // user32 has SM_DIGITIZER and SM_MAXIMUMTOUCHES from here: NID_INTEGRATED_TOUCH, _MULTI_INPUT and _READY in the low byte, ten above it.
+    if (win32k::touch_screen()) {
+        RegNode* tablet = &machine;
+        for (const char16_t* k : {u"SOFTWARE", u"Microsoft", u"Windows", u"Tablet PC"}) tablet = &ensure(*tablet, k, false);
+        set_dword(*tablet, u"IsTabletPC", 0xC1 | 10 << 8);
+    }
+
     // What Windows Installer finds on a computer with Windows installed. It removes the keys it leaves
     // empty, up to one it still has open, which Patches keeps it from; and it removes a program's folders
     // only when it could note in Folders that it had made them.
@@ -2430,6 +2497,12 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     set_dword(*chrome, u"DefaultBrowserSettingEnabled", 0);
     set_dword(*chrome, u"RendererAppContainerEnabled", 0);
     set_dword(*chrome, u"BackgroundModeEnabled", 0);
+    // Office signs in through Windows' account broker on every Windows 10 and 11, and only asks for the version. The broker is a
+    // packaged app that does not run here, and all that Office says is "something went wrong" [4wp0s]. With this setting of
+    // its own it shows Microsoft's page itself, as it does on older versions. It reads it from the person's registry only.
+    RegNode* office = &their;
+    for (const char16_t* k : {u"Microsoft", u"Office", u"16.0", u"Common", u"ExperimentEcs", u"Overrides"}) office = &ensure(*office, k, false);
+    if (const char16_t* gate = u"Microsoft.Office.Identity.TestGate.DisableBrokerForOneAuth"; !reg_value(*office, gate)) set_sz(*office, gate, u"true");
 
     // What Windows writes here as it starts. Installers read it to choose their files, letter by letter.
     RegNode* vars = system.get();

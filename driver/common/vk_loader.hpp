@@ -1,176 +1,315 @@
-// Minimal in-process Vulkan entry-point loader for the Android-side daemons (pntgpu, pntvk).
+// Dynamic Vulkan driver loader shared by pntgpu and pntvk.
 //
-// Android's system libvulkan.so only loads the phone's vendor driver: it ignores VK_ICD_FILENAMES
-// and VK_DRIVER_FILES. To run on a bundled open-source driver (Mesa Turnip, a direct ICD that
-// exports vk_icdGetInstanceProcAddr), the daemons open the driver library themselves and call
-// Vulkan through these function pointers, with VK_NO_PROTOTYPES.
-//
-// Driver choice:
-//   POCKETNT_VK_DRIVER=system        the phone's own system loader and driver
-//   POCKETNT_VK_DRIVER=/path/x.so    that library (a direct ICD, a Vulkan loader, or an Android Vulkan HAL
-//                                    module such as the Turnip packs for Winlator and AdrenoTools)
-//   unset                            a bundled Turnip next to the program (libvk_turnip.so or
-//                                    libvulkan_freedreno.so), else the system loader
+// Allows plugging in a custom Vulkan driver (such as Mesa Turnip / Freedreno or
+// an extracted AdrenoTools driver package) without linking against Android's
+// libvulkan.so directly. Falls back cleanly to system libvulkan.so when no
+// custom driver is configured or if loading fails.
 #pragma once
 
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
+
 #include <vulkan/vulkan.h>
+#ifdef __ANDROID__
 #include <vulkan/vulkan_android.h>
+#endif
 
-// Commands that need no instance.
-#define PNT_VK_GLOBAL(X)               \
-    X(vkCreateInstance)                \
+namespace pnt_vk_loader {
+
+// What a driver is loaded for. Test: to see whether it is any good, whatever happened before. Ask: to say what Windows will get.
+// Draw: for a program of Windows, which is counted until the driver has drawn something.
+enum class Use { Test, Ask, Draw };
+
+// Opens the driver that POCKETNT_VULKAN_DRIVER names, or else the phone's libvulkan.so, and loads what comes before an instance.
+bool init(bool verbose = false, Use use = Use::Test);
+void settle(bool drew);  // it has drawn something, or ends in order without
+bool counted();          // a chosen driver is in use, and has not drawn anything yet as far as is known
+
+// Switches from a custom driver back to system libvulkan.so (e.g., if a custom
+// driver loaded via dlopen but rejected this GPU at vkCreateInstance or
+// vkEnumeratePhysicalDevices). Returns false if already on system driver or if
+// POCKETNT_VULKAN_STRICT=1 is set.
+bool fallback_to_system(const char* reason = nullptr);
+
+// Loads instance-level Vulkan entry points after vkCreateInstance succeeds.
+bool load_instance(VkInstance instance);
+
+// Loads device-level Vulkan entry points after vkCreateDevice succeeds.
+bool load_device(VkDevice device);
+
+// Metadata about the currently loaded driver.
+const char* driver_path();
+const char* driver_source();  // "env", "system", or "none"
+const char* driver_abi();     // "icd", "loader", "hal", or "none"
+bool is_custom();
+const char* last_error();
+
+// X-macro lists of all core Vulkan functions used by pntgpu and pntvk.
+// Extension and Vulkan 1.2/1.3 optional functions in pntgpu (later_vk, p_fd,
+// p_android, p_*_xfb) are resolved via vkGetDeviceProcAddr as before.
+#define PNT_VK_GLOBAL_FUNCS(X) \
+    X(vkEnumerateInstanceVersion) \
     X(vkEnumerateInstanceExtensionProperties) \
-    X(vkEnumerateInstanceVersion)
+    X(vkCreateInstance)
 
-// Commands that need an instance (or a physical device from one).
-#define PNT_VK_INSTANCE(X)             \
-    X(vkCreateDevice)                  \
-    X(vkDestroyInstance)               \
-    X(vkEnumerateDeviceExtensionProperties) \
-    X(vkEnumeratePhysicalDevices)      \
-    X(vkGetDeviceProcAddr)             \
-    X(vkGetPhysicalDeviceExternalBufferProperties) \
-    X(vkGetPhysicalDeviceFeatures)     \
-    X(vkGetPhysicalDeviceFeatures2)    \
-    X(vkGetPhysicalDeviceFormatProperties) \
-    X(vkGetPhysicalDeviceImageFormatProperties) \
+#define PNT_VK_INSTANCE_FUNCS(X) \
+    X(vkDestroyInstance) \
+    X(vkEnumeratePhysicalDevices) \
+    X(vkGetPhysicalDeviceProperties) \
+    X(vkGetPhysicalDeviceProperties2) \
+    X(vkGetPhysicalDeviceFeatures) \
+    X(vkGetPhysicalDeviceFeatures2) \
     X(vkGetPhysicalDeviceMemoryProperties) \
     X(vkGetPhysicalDeviceMemoryProperties2) \
-    X(vkGetPhysicalDeviceProperties)   \
-    X(vkGetPhysicalDeviceProperties2)  \
-    X(vkGetPhysicalDeviceQueueFamilyProperties)
+    X(vkGetPhysicalDeviceQueueFamilyProperties) \
+    X(vkGetPhysicalDeviceFormatProperties) \
+    X(vkGetPhysicalDeviceImageFormatProperties) \
+    X(vkGetPhysicalDeviceExternalBufferProperties) \
+    X(vkEnumerateDeviceExtensionProperties) \
+    X(vkCreateDevice) \
+    X(vkGetDeviceProcAddr)
 
-// Commands that need a logical device.
-#define PNT_VK_DEVICE(X)               \
-    X(vkAllocateCommandBuffers)        \
-    X(vkAllocateDescriptorSets)        \
-    X(vkAllocateMemory)                \
-    X(vkBeginCommandBuffer)            \
-    X(vkBindBufferMemory)              \
-    X(vkBindImageMemory)               \
-    X(vkCmdBeginQuery)                 \
-    X(vkCmdBeginRenderPass)            \
-    X(vkCmdBindDescriptorSets)         \
-    X(vkCmdBindIndexBuffer)            \
-    X(vkCmdBindPipeline)               \
-    X(vkCmdBindVertexBuffers)          \
-    X(vkCmdBlitImage)                  \
-    X(vkCmdClearAttachments)           \
-    X(vkCmdClearColorImage)            \
-    X(vkCmdClearDepthStencilImage)     \
-    X(vkCmdCopyBuffer)                 \
-    X(vkCmdCopyBufferToImage)          \
-    X(vkCmdCopyImage)                  \
-    X(vkCmdCopyImageToBuffer)          \
-    X(vkCmdDispatch)                   \
-    X(vkCmdDispatchIndirect)           \
-    X(vkCmdDraw)                       \
-    X(vkCmdDrawIndexed)                \
-    X(vkCmdDrawIndexedIndirect)        \
-    X(vkCmdDrawIndirect)               \
-    X(vkCmdEndQuery)                   \
-    X(vkCmdEndRenderPass)              \
-    X(vkCmdExecuteCommands)            \
-    X(vkCmdFillBuffer)                 \
-    X(vkCmdNextSubpass)                \
-    X(vkCmdPipelineBarrier)            \
-    X(vkCmdPushConstants)              \
-    X(vkCmdResetQueryPool)             \
-    X(vkCmdResolveImage)               \
-    X(vkCmdSetBlendConstants)          \
-    X(vkCmdSetDepthBias)               \
-    X(vkCmdSetDepthBounds)             \
-    X(vkCmdSetLineWidth)               \
-    X(vkCmdSetScissor)                 \
-    X(vkCmdSetStencilCompareMask)      \
-    X(vkCmdSetStencilReference)        \
-    X(vkCmdSetStencilWriteMask)        \
-    X(vkCmdSetViewport)                \
-    X(vkCmdUpdateBuffer)               \
-    X(vkCmdWriteTimestamp)             \
-    X(vkCreateBuffer)                  \
-    X(vkCreateBufferView)              \
-    X(vkCreateCommandPool)             \
-    X(vkCreateComputePipelines)        \
-    X(vkCreateDescriptorPool)          \
-    X(vkCreateDescriptorSetLayout)     \
-    X(vkCreateFence)                   \
-    X(vkCreateFramebuffer)             \
-    X(vkCreateGraphicsPipelines)       \
-    X(vkCreateImage)                   \
-    X(vkCreateImageView)               \
-    X(vkCreatePipelineCache)           \
-    X(vkCreatePipelineLayout)          \
-    X(vkCreateQueryPool)               \
-    X(vkCreateRenderPass)              \
-    X(vkCreateSampler)                 \
-    X(vkCreateSemaphore)               \
-    X(vkCreateShaderModule)            \
-    X(vkDestroyBuffer)                 \
-    X(vkDestroyBufferView)             \
-    X(vkDestroyCommandPool)            \
-    X(vkDestroyDescriptorPool)         \
-    X(vkDestroyDescriptorSetLayout)    \
-    X(vkDestroyDevice)                 \
-    X(vkDestroyFence)                  \
-    X(vkDestroyFramebuffer)            \
-    X(vkDestroyImage)                  \
-    X(vkDestroyImageView)              \
-    X(vkDestroyPipeline)               \
-    X(vkDestroyPipelineLayout)         \
-    X(vkDestroyPipelineCache)          \
-    X(vkDestroyQueryPool)              \
-    X(vkDestroyRenderPass)             \
-    X(vkDestroySampler)                \
-    X(vkDestroySemaphore)              \
-    X(vkDestroyShaderModule)           \
-    X(vkDeviceWaitIdle)                \
-    X(vkEndCommandBuffer)              \
-    X(vkFlushMappedMemoryRanges)       \
-    X(vkFreeCommandBuffers)            \
-    X(vkFreeDescriptorSets)            \
-    X(vkFreeMemory)                    \
-    X(vkGetAndroidHardwareBufferPropertiesANDROID) \
-    X(vkGetBufferMemoryRequirements)   \
-    X(vkGetDeviceQueue)                \
-    X(vkGetFenceStatus)                \
-    X(vkGetImageMemoryRequirements)    \
-    X(vkGetPipelineCacheData)          \
-    X(vkGetQueryPoolResults)           \
-    X(vkInvalidateMappedMemoryRanges)  \
-    X(vkMapMemory)                     \
-    X(vkQueueSubmit)                   \
-    X(vkQueueWaitIdle)                 \
-    X(vkResetCommandBuffer)            \
-    X(vkResetCommandPool)              \
-    X(vkResetDescriptorPool)           \
-    X(vkResetFences)                   \
-    X(vkUnmapMemory)                   \
-    X(vkUpdateDescriptorSets)          \
-    X(vkWaitForFences)
+#define PNT_VK_DEVICE_FUNCS(X) \
+    X(vkDestroyDevice) \
+    X(vkDeviceWaitIdle) \
+    X(vkGetDeviceQueue) \
+    X(vkQueueSubmit) \
+    X(vkQueueWaitIdle) \
+    X(vkAllocateMemory) \
+    X(vkFreeMemory) \
+    X(vkMapMemory) \
+    X(vkUnmapMemory) \
+    X(vkFlushMappedMemoryRanges) \
+    X(vkInvalidateMappedMemoryRanges) \
+    X(vkBindBufferMemory) \
+    X(vkBindImageMemory) \
+    X(vkGetBufferMemoryRequirements) \
+    X(vkGetImageMemoryRequirements) \
+    X(vkCreateFence) \
+    X(vkDestroyFence) \
+    X(vkResetFences) \
+    X(vkGetFenceStatus) \
+    X(vkWaitForFences) \
+    X(vkCreateSemaphore) \
+    X(vkDestroySemaphore) \
+    X(vkCreateQueryPool) \
+    X(vkDestroyQueryPool) \
+    X(vkGetQueryPoolResults) \
+    X(vkCreateBuffer) \
+    X(vkDestroyBuffer) \
+    X(vkCreateBufferView) \
+    X(vkDestroyBufferView) \
+    X(vkCreateImage) \
+    X(vkDestroyImage) \
+    X(vkCreateImageView) \
+    X(vkDestroyImageView) \
+    X(vkCreateShaderModule) \
+    X(vkDestroyShaderModule) \
+    X(vkCreatePipelineCache) \
+    X(vkDestroyPipelineCache) \
+    X(vkGetPipelineCacheData) \
+    X(vkCreateGraphicsPipelines) \
+    X(vkCreateComputePipelines) \
+    X(vkDestroyPipeline) \
+    X(vkCreatePipelineLayout) \
+    X(vkDestroyPipelineLayout) \
+    X(vkCreateSampler) \
+    X(vkDestroySampler) \
+    X(vkCreateDescriptorSetLayout) \
+    X(vkDestroyDescriptorSetLayout) \
+    X(vkCreateDescriptorPool) \
+    X(vkDestroyDescriptorPool) \
+    X(vkResetDescriptorPool) \
+    X(vkAllocateDescriptorSets) \
+    X(vkFreeDescriptorSets) \
+    X(vkUpdateDescriptorSets) \
+    X(vkCreateFramebuffer) \
+    X(vkDestroyFramebuffer) \
+    X(vkCreateRenderPass) \
+    X(vkDestroyRenderPass) \
+    X(vkCreateCommandPool) \
+    X(vkDestroyCommandPool) \
+    X(vkResetCommandPool) \
+    X(vkAllocateCommandBuffers) \
+    X(vkFreeCommandBuffers) \
+    X(vkBeginCommandBuffer) \
+    X(vkEndCommandBuffer) \
+    X(vkResetCommandBuffer) \
+    X(vkCmdBindPipeline) \
+    X(vkCmdSetViewport) \
+    X(vkCmdSetScissor) \
+    X(vkCmdSetDepthBias) \
+    X(vkCmdSetBlendConstants) \
+    X(vkCmdSetStencilCompareMask) \
+    X(vkCmdSetStencilWriteMask) \
+    X(vkCmdSetStencilReference) \
+    X(vkCmdBindDescriptorSets) \
+    X(vkCmdBindIndexBuffer) \
+    X(vkCmdBindVertexBuffers) \
+    X(vkCmdDraw) \
+    X(vkCmdDrawIndexed) \
+    X(vkCmdDrawIndirect) \
+    X(vkCmdDrawIndexedIndirect) \
+    X(vkCmdDispatch) \
+    X(vkCmdDispatchIndirect) \
+    X(vkCmdCopyBuffer) \
+    X(vkCmdCopyImage) \
+    X(vkCmdBlitImage) \
+    X(vkCmdCopyBufferToImage) \
+    X(vkCmdCopyImageToBuffer) \
+    X(vkCmdUpdateBuffer) \
+    X(vkCmdFillBuffer) \
+    X(vkCmdClearColorImage) \
+    X(vkCmdClearDepthStencilImage) \
+    X(vkCmdClearAttachments) \
+    X(vkCmdResolveImage) \
+    X(vkCmdPipelineBarrier) \
+    X(vkCmdBeginQuery) \
+    X(vkCmdEndQuery) \
+    X(vkCmdResetQueryPool) \
+    X(vkCmdWriteTimestamp) \
+    X(vkCmdSetLineWidth) \
+    X(vkCmdSetDepthBounds) \
+    X(vkCmdPushConstants) \
+    X(vkCmdBeginRenderPass) \
+    X(vkCmdEndRenderPass)
 
-#define PNT_VK_COMMANDS(X) \
-    PNT_VK_GLOBAL(X)       \
-    PNT_VK_INSTANCE(X)     \
-    PNT_VK_DEVICE(X)
+namespace fn {
+extern PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr;
+#define PNT_VK_DECL(name) extern PFN_##name p_##name;
+PNT_VK_GLOBAL_FUNCS(PNT_VK_DECL)
+PNT_VK_INSTANCE_FUNCS(PNT_VK_DECL)
+PNT_VK_DEVICE_FUNCS(PNT_VK_DECL)
+#undef PNT_VK_DECL
+}  // namespace fn
 
-#define PNT_VK_DECLARE(name) extern PFN_##name name;
-PNT_VK_COMMANDS(PNT_VK_DECLARE)
-#undef PNT_VK_DECLARE
+}  // namespace pnt_vk_loader
 
-// Opens the chosen driver and resolves the global commands. False on failure: error() says why.
-bool pnt_vk_load();
-// Resolves the instance-level commands. Call after vkCreateInstance.
-bool pnt_vk_load_instance(VkInstance instance);
-// Resolves the device-level commands. Call after vkCreateDevice.
-bool pnt_vk_load_device(VkDevice device);
-
-// "turnip", "system", or the name of the library that POCKETNT_VK_DRIVER named.
-const char* pnt_vk_driver_name();
-// Why the last pnt_vk_load() failed.
-const char* pnt_vk_error();
-// The driver's vkGetInstanceProcAddr (null instance asks for global commands).
-PFN_vkVoidFunction pnt_vk_gipa(VkInstance instance, const char* name);
+// Redirect standard Vulkan API calls to the dynamically loaded function pointers
+// while keeping symbol names inside pnt_vk_loader::fn so they never collide with
+// exported symbols inside dlopen()'d Turnip / Android Vulkan libraries.
+#ifndef PNT_VK_LOADER_IMPLEMENTATION
+#define vkGetInstanceProcAddr (::pnt_vk_loader::fn::p_vkGetInstanceProcAddr)
+#define vkEnumerateInstanceVersion (::pnt_vk_loader::fn::p_vkEnumerateInstanceVersion)
+#define vkEnumerateInstanceExtensionProperties (::pnt_vk_loader::fn::p_vkEnumerateInstanceExtensionProperties)
+#define vkCreateInstance (::pnt_vk_loader::fn::p_vkCreateInstance)
+#define vkDestroyInstance (::pnt_vk_loader::fn::p_vkDestroyInstance)
+#define vkEnumeratePhysicalDevices (::pnt_vk_loader::fn::p_vkEnumeratePhysicalDevices)
+#define vkGetPhysicalDeviceProperties (::pnt_vk_loader::fn::p_vkGetPhysicalDeviceProperties)
+#define vkGetPhysicalDeviceProperties2 (::pnt_vk_loader::fn::p_vkGetPhysicalDeviceProperties2)
+#define vkGetPhysicalDeviceFeatures (::pnt_vk_loader::fn::p_vkGetPhysicalDeviceFeatures)
+#define vkGetPhysicalDeviceFeatures2 (::pnt_vk_loader::fn::p_vkGetPhysicalDeviceFeatures2)
+#define vkGetPhysicalDeviceMemoryProperties (::pnt_vk_loader::fn::p_vkGetPhysicalDeviceMemoryProperties)
+#define vkGetPhysicalDeviceMemoryProperties2 (::pnt_vk_loader::fn::p_vkGetPhysicalDeviceMemoryProperties2)
+#define vkGetPhysicalDeviceQueueFamilyProperties (::pnt_vk_loader::fn::p_vkGetPhysicalDeviceQueueFamilyProperties)
+#define vkGetPhysicalDeviceFormatProperties (::pnt_vk_loader::fn::p_vkGetPhysicalDeviceFormatProperties)
+#define vkGetPhysicalDeviceImageFormatProperties (::pnt_vk_loader::fn::p_vkGetPhysicalDeviceImageFormatProperties)
+#define vkGetPhysicalDeviceExternalBufferProperties (::pnt_vk_loader::fn::p_vkGetPhysicalDeviceExternalBufferProperties)
+#define vkEnumerateDeviceExtensionProperties (::pnt_vk_loader::fn::p_vkEnumerateDeviceExtensionProperties)
+#define vkCreateDevice (::pnt_vk_loader::fn::p_vkCreateDevice)
+#define vkGetDeviceProcAddr (::pnt_vk_loader::fn::p_vkGetDeviceProcAddr)
+#define vkDestroyDevice (::pnt_vk_loader::fn::p_vkDestroyDevice)
+#define vkDeviceWaitIdle (::pnt_vk_loader::fn::p_vkDeviceWaitIdle)
+#define vkGetDeviceQueue (::pnt_vk_loader::fn::p_vkGetDeviceQueue)
+#define vkQueueSubmit (::pnt_vk_loader::fn::p_vkQueueSubmit)
+#define vkQueueWaitIdle (::pnt_vk_loader::fn::p_vkQueueWaitIdle)
+#define vkAllocateMemory (::pnt_vk_loader::fn::p_vkAllocateMemory)
+#define vkFreeMemory (::pnt_vk_loader::fn::p_vkFreeMemory)
+#define vkMapMemory (::pnt_vk_loader::fn::p_vkMapMemory)
+#define vkUnmapMemory (::pnt_vk_loader::fn::p_vkUnmapMemory)
+#define vkFlushMappedMemoryRanges (::pnt_vk_loader::fn::p_vkFlushMappedMemoryRanges)
+#define vkInvalidateMappedMemoryRanges (::pnt_vk_loader::fn::p_vkInvalidateMappedMemoryRanges)
+#define vkBindBufferMemory (::pnt_vk_loader::fn::p_vkBindBufferMemory)
+#define vkBindImageMemory (::pnt_vk_loader::fn::p_vkBindImageMemory)
+#define vkGetBufferMemoryRequirements (::pnt_vk_loader::fn::p_vkGetBufferMemoryRequirements)
+#define vkGetImageMemoryRequirements (::pnt_vk_loader::fn::p_vkGetImageMemoryRequirements)
+#define vkCreateFence (::pnt_vk_loader::fn::p_vkCreateFence)
+#define vkDestroyFence (::pnt_vk_loader::fn::p_vkDestroyFence)
+#define vkResetFences (::pnt_vk_loader::fn::p_vkResetFences)
+#define vkGetFenceStatus (::pnt_vk_loader::fn::p_vkGetFenceStatus)
+#define vkWaitForFences (::pnt_vk_loader::fn::p_vkWaitForFences)
+#define vkCreateSemaphore (::pnt_vk_loader::fn::p_vkCreateSemaphore)
+#define vkDestroySemaphore (::pnt_vk_loader::fn::p_vkDestroySemaphore)
+#define vkCreateQueryPool (::pnt_vk_loader::fn::p_vkCreateQueryPool)
+#define vkDestroyQueryPool (::pnt_vk_loader::fn::p_vkDestroyQueryPool)
+#define vkGetQueryPoolResults (::pnt_vk_loader::fn::p_vkGetQueryPoolResults)
+#define vkCreateBuffer (::pnt_vk_loader::fn::p_vkCreateBuffer)
+#define vkDestroyBuffer (::pnt_vk_loader::fn::p_vkDestroyBuffer)
+#define vkCreateBufferView (::pnt_vk_loader::fn::p_vkCreateBufferView)
+#define vkDestroyBufferView (::pnt_vk_loader::fn::p_vkDestroyBufferView)
+#define vkCreateImage (::pnt_vk_loader::fn::p_vkCreateImage)
+#define vkDestroyImage (::pnt_vk_loader::fn::p_vkDestroyImage)
+#define vkCreateImageView (::pnt_vk_loader::fn::p_vkCreateImageView)
+#define vkDestroyImageView (::pnt_vk_loader::fn::p_vkDestroyImageView)
+#define vkCreateShaderModule (::pnt_vk_loader::fn::p_vkCreateShaderModule)
+#define vkDestroyShaderModule (::pnt_vk_loader::fn::p_vkDestroyShaderModule)
+#define vkCreatePipelineCache (::pnt_vk_loader::fn::p_vkCreatePipelineCache)
+#define vkDestroyPipelineCache (::pnt_vk_loader::fn::p_vkDestroyPipelineCache)
+#define vkGetPipelineCacheData (::pnt_vk_loader::fn::p_vkGetPipelineCacheData)
+#define vkCreateGraphicsPipelines (::pnt_vk_loader::fn::p_vkCreateGraphicsPipelines)
+#define vkCreateComputePipelines (::pnt_vk_loader::fn::p_vkCreateComputePipelines)
+#define vkDestroyPipeline (::pnt_vk_loader::fn::p_vkDestroyPipeline)
+#define vkCreatePipelineLayout (::pnt_vk_loader::fn::p_vkCreatePipelineLayout)
+#define vkDestroyPipelineLayout (::pnt_vk_loader::fn::p_vkDestroyPipelineLayout)
+#define vkCreateSampler (::pnt_vk_loader::fn::p_vkCreateSampler)
+#define vkDestroySampler (::pnt_vk_loader::fn::p_vkDestroySampler)
+#define vkCreateDescriptorSetLayout (::pnt_vk_loader::fn::p_vkCreateDescriptorSetLayout)
+#define vkDestroyDescriptorSetLayout (::pnt_vk_loader::fn::p_vkDestroyDescriptorSetLayout)
+#define vkCreateDescriptorPool (::pnt_vk_loader::fn::p_vkCreateDescriptorPool)
+#define vkDestroyDescriptorPool (::pnt_vk_loader::fn::p_vkDestroyDescriptorPool)
+#define vkResetDescriptorPool (::pnt_vk_loader::fn::p_vkResetDescriptorPool)
+#define vkAllocateDescriptorSets (::pnt_vk_loader::fn::p_vkAllocateDescriptorSets)
+#define vkFreeDescriptorSets (::pnt_vk_loader::fn::p_vkFreeDescriptorSets)
+#define vkUpdateDescriptorSets (::pnt_vk_loader::fn::p_vkUpdateDescriptorSets)
+#define vkCreateFramebuffer (::pnt_vk_loader::fn::p_vkCreateFramebuffer)
+#define vkDestroyFramebuffer (::pnt_vk_loader::fn::p_vkDestroyFramebuffer)
+#define vkCreateRenderPass (::pnt_vk_loader::fn::p_vkCreateRenderPass)
+#define vkDestroyRenderPass (::pnt_vk_loader::fn::p_vkDestroyRenderPass)
+#define vkCreateCommandPool (::pnt_vk_loader::fn::p_vkCreateCommandPool)
+#define vkDestroyCommandPool (::pnt_vk_loader::fn::p_vkDestroyCommandPool)
+#define vkResetCommandPool (::pnt_vk_loader::fn::p_vkResetCommandPool)
+#define vkAllocateCommandBuffers (::pnt_vk_loader::fn::p_vkAllocateCommandBuffers)
+#define vkFreeCommandBuffers (::pnt_vk_loader::fn::p_vkFreeCommandBuffers)
+#define vkBeginCommandBuffer (::pnt_vk_loader::fn::p_vkBeginCommandBuffer)
+#define vkEndCommandBuffer (::pnt_vk_loader::fn::p_vkEndCommandBuffer)
+#define vkResetCommandBuffer (::pnt_vk_loader::fn::p_vkResetCommandBuffer)
+#define vkCmdBindPipeline (::pnt_vk_loader::fn::p_vkCmdBindPipeline)
+#define vkCmdSetViewport (::pnt_vk_loader::fn::p_vkCmdSetViewport)
+#define vkCmdSetScissor (::pnt_vk_loader::fn::p_vkCmdSetScissor)
+#define vkCmdSetDepthBias (::pnt_vk_loader::fn::p_vkCmdSetDepthBias)
+#define vkCmdSetBlendConstants (::pnt_vk_loader::fn::p_vkCmdSetBlendConstants)
+#define vkCmdSetStencilCompareMask (::pnt_vk_loader::fn::p_vkCmdSetStencilCompareMask)
+#define vkCmdSetStencilWriteMask (::pnt_vk_loader::fn::p_vkCmdSetStencilWriteMask)
+#define vkCmdSetStencilReference (::pnt_vk_loader::fn::p_vkCmdSetStencilReference)
+#define vkCmdBindDescriptorSets (::pnt_vk_loader::fn::p_vkCmdBindDescriptorSets)
+#define vkCmdBindIndexBuffer (::pnt_vk_loader::fn::p_vkCmdBindIndexBuffer)
+#define vkCmdBindVertexBuffers (::pnt_vk_loader::fn::p_vkCmdBindVertexBuffers)
+#define vkCmdDraw (::pnt_vk_loader::fn::p_vkCmdDraw)
+#define vkCmdDrawIndexed (::pnt_vk_loader::fn::p_vkCmdDrawIndexed)
+#define vkCmdDrawIndirect (::pnt_vk_loader::fn::p_vkCmdDrawIndirect)
+#define vkCmdDrawIndexedIndirect (::pnt_vk_loader::fn::p_vkCmdDrawIndexedIndirect)
+#define vkCmdDispatch (::pnt_vk_loader::fn::p_vkCmdDispatch)
+#define vkCmdDispatchIndirect (::pnt_vk_loader::fn::p_vkCmdDispatchIndirect)
+#define vkCmdCopyBuffer (::pnt_vk_loader::fn::p_vkCmdCopyBuffer)
+#define vkCmdCopyImage (::pnt_vk_loader::fn::p_vkCmdCopyImage)
+#define vkCmdBlitImage (::pnt_vk_loader::fn::p_vkCmdBlitImage)
+#define vkCmdCopyBufferToImage (::pnt_vk_loader::fn::p_vkCmdCopyBufferToImage)
+#define vkCmdCopyImageToBuffer (::pnt_vk_loader::fn::p_vkCmdCopyImageToBuffer)
+#define vkCmdUpdateBuffer (::pnt_vk_loader::fn::p_vkCmdUpdateBuffer)
+#define vkCmdFillBuffer (::pnt_vk_loader::fn::p_vkCmdFillBuffer)
+#define vkCmdClearColorImage (::pnt_vk_loader::fn::p_vkCmdClearColorImage)
+#define vkCmdClearDepthStencilImage (::pnt_vk_loader::fn::p_vkCmdClearDepthStencilImage)
+#define vkCmdClearAttachments (::pnt_vk_loader::fn::p_vkCmdClearAttachments)
+#define vkCmdResolveImage (::pnt_vk_loader::fn::p_vkCmdResolveImage)
+#define vkCmdPipelineBarrier (::pnt_vk_loader::fn::p_vkCmdPipelineBarrier)
+#define vkCmdBeginQuery (::pnt_vk_loader::fn::p_vkCmdBeginQuery)
+#define vkCmdEndQuery (::pnt_vk_loader::fn::p_vkCmdEndQuery)
+#define vkCmdResetQueryPool (::pnt_vk_loader::fn::p_vkCmdResetQueryPool)
+#define vkCmdWriteTimestamp (::pnt_vk_loader::fn::p_vkCmdWriteTimestamp)
+#define vkCmdSetLineWidth (::pnt_vk_loader::fn::p_vkCmdSetLineWidth)
+#define vkCmdSetDepthBounds (::pnt_vk_loader::fn::p_vkCmdSetDepthBounds)
+#define vkCmdPushConstants (::pnt_vk_loader::fn::p_vkCmdPushConstants)
+#define vkCmdBeginRenderPass (::pnt_vk_loader::fn::p_vkCmdBeginRenderPass)
+#define vkCmdEndRenderPass (::pnt_vk_loader::fn::p_vkCmdEndRenderPass)
+#endif

@@ -24,7 +24,7 @@ import java.util.function.Supplier;
  * The on-screen gamepad is one of the choices of the same list, and uses the same editor.
  */
 final class ScreenKeys {
-    private static final int[] SIZES = {48, 60, 76};
+    private static final int[] SIZES = {48, 60, 76, 96, 120};
     private static final float SEE_THROUGH = .65f;
     private static final int REPEAT_AFTER_MS = 500, REPEAT_MS = 40;
     private static final String PREF_GAMEPAD = "gamepad shown";  // the same key as the gamepad menu (TouchPad.ON)

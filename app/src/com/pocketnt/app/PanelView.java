@@ -22,6 +22,7 @@ import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
@@ -126,6 +127,40 @@ final class PanelView extends View {
         fingerDraws = on;
     }
 
+    private boolean touches;
+
+    /** Programs get the fingers themselves, as from a touch screen of Windows, and decide what they do. */
+    void setTouches(boolean on) {
+        touches = on;
+    }
+
+    /** Tells of all fingers: which is where, and whether it comes (0), is there (1) or goes (2). */
+    private boolean onTouches(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            requestFocus();
+            touched.run();
+            fling.forceFinished(true);
+        }
+        boolean comes = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN;
+        boolean goes = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP;
+        StringBuilder line = new StringBuilder("u");
+        for (int i = 0; i < e.getPointerCount() && i < 10; i++) {
+            boolean it = i == e.getActionIndex();
+            int what = action == MotionEvent.ACTION_CANCEL || goes && it ? 2 : comes && it ? 0 : 1;
+            line.append(' ').append(e.getPointerId(i)).append(' ').append((int) toDesktopX(e.getX(i))).append(' ')
+                    .append((int) toDesktopY(e.getY(i))).append(' ').append(what);
+        }
+        link.touches(line.toString());
+        if (action == MotionEvent.ACTION_UP) {
+            tapX = e.getX();
+            tapY = e.getY();
+            tapTime = SystemClock.uptimeMillis();
+            postDelayed(matchKeyboard, 250);
+        }
+        return true;
+    }
+
     void setThreeFingerMenu(boolean on) {
         threeFingerMenu = on;
     }
@@ -226,6 +261,37 @@ final class PanelView extends View {
         }
         if (isShown()) Hud.frame();
         if (!externalTouchpad) postInvalidateOnAnimation();
+    }
+
+    /** Whether Windows' picture is as large as was asked for, or is on another display. */
+    boolean fits() {
+        return externalTouchpad || link != null && shown != null && link.fits(shown);
+    }
+
+    private final ViewTreeObserver.OnPreDrawListener awaits = this::cameOrLate;
+    private long awaitedUntil;
+
+    /**
+     * The phone is turned. Android shows the screen as it was until this window draws. So the window waits for Windows' picture of the new size, for a
+     * second at most: the old one would be seen small, in the middle of a black screen.
+     */
+    void awaitPicture() {
+        getViewTreeObserver().removeOnPreDrawListener(awaits);
+        getViewTreeObserver().addOnPreDrawListener(awaits);
+        awaitedUntil = SystemClock.uptimeMillis() + 1000;
+    }
+
+    private boolean cameOrLate() {
+        if (!fits() && SystemClock.uptimeMillis() < awaitedUntil) return false;
+        getViewTreeObserver().removeOnPreDrawListener(awaits);
+        return true;
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        flushClick();
+        getViewTreeObserver().removeOnPreDrawListener(awaits);  // the window goes on with something else
+        super.onDetachedFromWindow();
     }
 
     void setCaret(Rect r, Rect window) {
@@ -537,15 +603,15 @@ final class PanelView extends View {
 
     // ---- Fingers ----
 
-    private enum Doing { NOTHING, WAITING, SCROLLING, DRAGGING, HELD, TWO, ZOOMING }
+    private enum Doing { NOTHING, WAITING, SCROLLING, DRAGGING, HELD, TWO, ZOOMING, PINCHING }
 
     private Doing doing = Doing.NOTHING;
     private float downX, downY;    // where the finger went down, in the view
     private float atX, atY;        // the last place, in the view
-    private long downTime, twoDownTime;
+    private long twoDownTime;
     private float zoom = 1, panX, panY;
     private float span, span0;     // between two fingers
-    private float leftX, leftY;    // of a scroll, less than a step, in desktop pixels
+    private float leftX, leftY;    // of a scroll not yet turned, in wheel units
     private boolean sideways;
     private int kindX = -1, kindY = -1;
     private boolean kindDrags;
@@ -554,17 +620,25 @@ final class PanelView extends View {
     private VelocityTracker speed;
     private final OverScroller fling;
     private float flungX, flungY;
+    private static final int CLICK_HOLD_MS = 45;
+    private int clickUpX, clickUpY;
+    private boolean clickPending;
+    private final Runnable releaseClick = this::flushClick;
     private final Runnable longPress = this::onLongPress;
     private final Runnable decide = this::decide;
 
-    /** A line of text is about 18 pixels high and scrolls by a third of a notch. */
+    /** The wheel turns 10 of a notch's 120 for every 4.5 desktop pixels the finger goes: a line of text is about 18 pixels high. */
     private static final float STEP = 4.5f;
-    private static final int STEP_WHEEL = 10;  // smooth sub-notch wheel ticks
+    private static final int STEP_WHEEL = 10;
 
     void setTouchKind(boolean drags, int x, int y) {
         kindDrags = drags;
         kindX = x;
         kindY = y;
+        if (drags && doing == Doing.SCROLLING && x == (int) toDesktopX(downX) && y == (int) toDesktopY(downY)) {
+            startDrag();  // it went on scrolling until the host said there is something to take hold of
+            return;
+        }
         if (doing == Doing.WAITING && Math.hypot(atX - downX, atY - downY) > slop) decide();
     }
 
@@ -574,7 +648,15 @@ final class PanelView extends View {
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
     }
 
+    private void flushClick() {
+        if (!clickPending) return;
+        removeCallbacks(releaseClick);
+        clickPending = false;
+        if (link != null) link.pointer(clickUpX, clickUpY, 0);
+    }
+
     private void press(float x, float y, int buttons) {
+        flushClick();
         link.pointer((int) toDesktopX(x), (int) toDesktopY(y), buttons);
     }
 
@@ -586,7 +668,7 @@ final class PanelView extends View {
         press(atX, atY, 1);
     }
 
-    /** The finger has moved: takes hold of what is there, or scrolls. The host knows which. */
+    /** The finger has moved: scrolls at once. Where there is something to take hold of is told later (setTouchKind). */
     private void decide() {
         removeCallbacks(decide);
         if (doing != Doing.WAITING || link == null) return;
@@ -595,12 +677,8 @@ final class PanelView extends View {
             startDrag();
             return;
         }
-        boolean known = kindX == (int) toDesktopX(downX) && kindY == (int) toDesktopY(downY);
-        if (!known && SystemClock.uptimeMillis() - downTime < 200) {
-            postDelayed(decide, 30);
-            return;
-        }
         removeCallbacks(longPress);
+        boolean known = kindX == (int) toDesktopX(downX) && kindY == (int) toDesktopY(downY);
         if (known && kindDrags) {
             startDrag();
             return;
@@ -611,20 +689,20 @@ final class PanelView extends View {
         scroll(atX - downX, atY - downY);
     }
 
-    /** Moves the content along with the finger: the wheel turned away moves it down. */
+    /** Moves the content along with the finger: the wheel turned away moves it down. What is less than a wheel unit waits for the next move. */
     private void scroll(float dx, float dy) {
         Bitmap b = shown;
         if (b == null || link == null) return;
         updateDst();
         if (dst.width() == 0) return;
-        float each = b.getWidth() / dst.width(), step = STEP * unit;
+        float each = b.getWidth() / dst.width() * STEP_WHEEL / (STEP * unit);  // wheel units for a view pixel
         if (sideways) leftX += dx * each;
         else leftY += dy * each;
-        int nx = (int) (leftX / step), ny = (int) (leftY / step);
-        leftX -= nx * step;
-        leftY -= ny * step;
-        if (ny != 0) link.wheel(ny * STEP_WHEEL);
-        if (nx != 0) link.wheelSideways(-nx * STEP_WHEEL);
+        int nx = (int) leftX, ny = (int) leftY;
+        leftX -= nx;
+        leftY -= ny;
+        if (ny != 0) link.wheel(ny);
+        if (nx != 0) link.wheelSideways(-nx);
     }
 
     @Override
@@ -648,6 +726,7 @@ final class PanelView extends View {
             }
             return onTouchMouse(e);
         }
+        if (touches) return onTouches(e);
         if (multiActive) return onMultiGesture(e);
         if (e.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN && e.getPointerCount() >= 3) {
             startMultiGesture(e);
@@ -665,7 +744,6 @@ final class PanelView extends View {
                 speed.addMovement(e);
                 downX = atX = x;
                 downY = atY = y;
-                downTime = SystemClock.uptimeMillis();
                 doing = Doing.WAITING;
                 press(x, y, 0);  // what is there says what a finger does
                 postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
@@ -758,8 +836,16 @@ final class PanelView extends View {
         }
     }
 
+    // Hold synthetic taps briefly so games that poll button state once per frame see the press.
     private void click(float x, float y, int button) {
-        link.click((int) toDesktopX(x), (int) toDesktopY(y), button);
+        flushClick();
+        int dx = (int) toDesktopX(x), dy = (int) toDesktopY(y);
+        link.pointer(dx, dy, 0);
+        link.pointer(dx, dy, button);
+        clickUpX = dx;
+        clickUpY = dy;
+        clickPending = true;
+        postDelayed(releaseClick, CLICK_HOLD_MS);
     }
 
     private void tap(float x, float y) {
@@ -779,14 +865,17 @@ final class PanelView extends View {
 
     /** Fingers apart zoom, together they scroll, or move what is zoomed. */
     private void twoFingers(MotionEvent e) {
-        if (doing != Doing.TWO && doing != Doing.ZOOMING && doing != Doing.SCROLLING) return;
+        if (doing != Doing.TWO && doing != Doing.ZOOMING && doing != Doing.PINCHING && doing != Doing.SCROLLING) return;
         float x = average(e, true), y = average(e, false), now = spanOf(e);
         if (doing == Doing.TWO) {
             // Two fingers that scroll are never quite as fast as each other: it is a zoom only where they mostly go apart or together.
             float apart = Math.abs(now - span0), along = (float) Math.hypot(x - downX, y - downY);
-            if (zoomable && apart > slop * 2 && apart > along * 1.5f) {
-                doing = Doing.ZOOMING;
-            } else if (along > slop && (!zoomable || apart <= along * 1.5f)) {
+            if (apart > slop * 2 && apart > along * 1.5f) {
+                // Without the magnifier the program itself zooms.
+                doing = zoomable ? Doing.ZOOMING : Doing.PINCHING;
+                padPinch = 0;
+                if (!zoomable) press(x, y, 0);
+            } else if (along > slop && apart <= along * 1.5f) {
                 doing = zoom > 1 ? Doing.ZOOMING : Doing.SCROLLING;
                 sideways = Math.abs(x - downX) > Math.abs(y - downY);
                 leftX = leftY = 0;
@@ -797,6 +886,8 @@ final class PanelView extends View {
         }
         if (doing == Doing.SCROLLING) {
             scroll(x - atX, y - atY);
+        } else if (doing == Doing.PINCHING) {
+            pinch(now / Math.max(1, span));
         } else {
             float before = zoom;
             zoom = Math.max(1, Math.min(5, zoom * now / Math.max(1, span)));
@@ -1055,11 +1146,19 @@ final class PanelView extends View {
      * phone has sent one before: then Back is a button at the side of the mouse, which does nothing.
      */
     boolean backOfMouse(KeyEvent e) {
-        if (e.getKeyCode() != KeyEvent.KEYCODE_BACK || !e.isFromSource(InputDevice.SOURCE_MOUSE) || fromKeyboard(e)) return false;
+        if (e.getKeyCode() != KeyEvent.KEYCODE_BACK || !ofMouse(e) || fromKeyboard(e)) return false;
         if (link == null || rightSeen || e.getRepeatCount() > 0) return true;
         rightIsBack = e.getAction() == KeyEvent.ACTION_DOWN;
-        link.pointer(mouseX, mouseY, rightIsBack ? 2 : 0);
+        if (hasPointerCapture()) moveCaptured(0, 0, virtualButtons & ~2 | (rightIsBack ? 2 : 0));
+        else link.pointer(mouseX, mouseY, rightIsBack ? 2 : 0);
         return true;
+    }
+
+    /** One that is captured has another source, and some phones call such a key one of a keyboard: then its device tells. */
+    private static boolean ofMouse(KeyEvent e) {
+        InputDevice d = e.getDevice();
+        return e.isFromSource(InputDevice.SOURCE_MOUSE) || e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+                || d != null && !d.isVirtual() && d.supportsSource(InputDevice.SOURCE_MOUSE);
     }
 
     // ---- A mouse or trackpad that is captured ----
@@ -1296,6 +1395,7 @@ final class PanelView extends View {
             return;
         }
         if (!on) releaseVirtualMouse();
+        else flushClick();
         mouseMode = on;
         if (persist) getContext().getSharedPreferences("app", Context.MODE_PRIVATE).edit().putBoolean("mouse mode", on).apply();
         removeCallbacks(longPress);
@@ -1519,10 +1619,10 @@ final class PanelView extends View {
     }
 
     /** The dock's wheel: dy is how far the finger went down the screen, in view pixels. It turns as a mouse's: pulled down, the page goes on. */
-    void dockWheel(float dy) {
+    void dockWheel(float by, boolean across) {
         if (!mouseMode) return;
-        sideways = false;
-        scroll(0, -dy);
+        sideways = across;
+        scroll(-by, -by);
     }
 
     private void releaseVirtualMouse() {
@@ -2261,6 +2361,7 @@ final class PanelView extends View {
     void releaseKeys() {
         for (int vk : held.values()) link.key(vk, false);
         held.clear();
+        flushClick();
         releaseVirtualMouse();
     }
 

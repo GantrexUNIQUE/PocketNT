@@ -1,4 +1,4 @@
-// pntsetup makes a PocketNT root filesystem from a Windows 11 ARM64 image: an ISO, .esd or .wim file. The app runs
+// pntsetup makes a PocketNT root filesystem from an image of Windows 11, for ARM64 or x64: an ISO, .esd or .wim file. The app runs
 // it on the phone; it works on a computer just as well.
 //
 //   pntsetup list IMAGE                                  the editions, one a line, separated by tabs
@@ -22,6 +22,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 
 #include "image.hpp"
@@ -34,10 +35,14 @@ const char* const kTypes[] = {"dll", "exe", "com", "drv", "nls", "ocx", "cpl",  
                               "tsp", "scr", "rs",  "uce", "mof", "json", "xsl", "xslt", "vbs", "js",  "cmd",
                               "bat", "dat", "gif", "png", "ico", "rll", "ime", "tbl", "wsf", "ini", "rsp",
                               "inf", "xml", "bin", "iec"};
+// ... but for OneDrive's installer, 80 MB. Windows runs it when somebody signs in for the first time, and the desktop here does not.
+// Who wants OneDrive gets a newer one from Microsoft.
+const char* const kNot = "onedrivesetup.exe";
 // ... and whole files and directories. {lang} is the language of the edition.
 const char* const kParts[] = {
     "Windows/Cursors", "Windows/Fonts", "Windows/Globalization", "Windows/Registration", "Windows/Branding",
     "Windows/ShellComponents", "Windows/ShellExperiences", "Windows/SystemResources", "Windows/Web",
+    "Windows/ImmersiveControlPanel", "Windows/SystemApps/Microsoft.UI.Xaml.CBS_8wekyb3d8bbwe",
     "Windows/resources", "Windows/en-US", "Windows/{lang}", "Windows/explorer.exe", "Windows/notepad.exe",
     "Windows/regedit.exe", "Windows/WindowsShell.Manifest", "Windows/System32/en-US", "Windows/System32/{lang}",
     "Windows/System32/drivers/etc", "Windows/System32/WinMetadata", "Windows/System32/spool/drivers/color",
@@ -50,13 +55,14 @@ const char* const kParts[] = {
     // Windows' own files are signed by lists of them, and here is where to look one up.
     "Windows/System32/CatRoot", "Windows/System32/catroot2",
     // The rest of Windows that is not in its directory, above all OLE DB and ADO, by which programs reach their data.
-    "Program Files/Common Files",
+    "Program Files/Common Files", "ProgramData/Microsoft/User Account Pictures",
     // The registry and the Start menu.
     "Windows/System32/config/SYSTEM", "Windows/System32/config/SOFTWARE", "Windows/System32/config/DEFAULT",
     "Windows/System32/config/SAM", "Windows/System32/config/SECURITY",
     // Installers ask the Windows Update Agent whether Windows waits for a restart. It ends the program if these are missing.
-    "Windows/UUS/uusp.json", "Windows/UUS/arm64/UusBrain.dll", "Windows/UUS/arm64/wuapicore.dll", "Windows/UUS/arm64/wupscore.dll",
-    "Windows/UUS/arm64/wutrust.dll", "Windows/UUS/arm64/en-US/wuapicore.dll.mui", "Windows/UUS/arm64/{lang}/wuapicore.dll.mui",
+    "Windows/UUS/uusp.json", "Windows/UUS/{cpu}/UusBrain.dll", "Windows/UUS/{cpu}/wuapicore.dll", "Windows/UUS/{cpu}/wupscore.dll",
+    "Windows/UUS/{cpu}/usosvcimpl.dll", "Windows/UUS/{cpu}/updatepolicycore.dll",
+    "Windows/UUS/{cpu}/wutrust.dll", "Windows/UUS/{cpu}/en-US/wuapicore.dll.mui", "Windows/UUS/{cpu}/{lang}/wuapicore.dll.mui",
     "ProgramData/Microsoft/Windows/Start Menu"};
 // Text that is spoken: the libraries and the voices of the edition's language. What Windows needs to understand speech stays out.
 const char* const kSpeech[] = {
@@ -155,7 +161,7 @@ void files_by_type(Entry& to, const Node& from) {
     for (auto& f : from.children) {
         if (f->directory()) continue;
         const size_t dot = f->name.rfind('.');
-        if (dot == std::string::npos) continue;
+        if (dot == std::string::npos || lower(f->name) == kNot) continue;
         const std::string type = lower(f->name.substr(dot + 1));
         if (std::any_of(std::begin(kTypes), std::end(kTypes), [&](const char* t) { return type == t; })) to.child(f->name).put(*f);
     }
@@ -187,12 +193,13 @@ void choose_x86(Entry& root, const Node& image, const std::string& lang) {
     common_controls(root, image, lang, "x86", "Windows/SysWOW64");
 }
 
-Entry choose(const Node& image, const std::string& lang, bool edge) {
+Entry choose(const Node& image, const std::string& lang, const std::string& cpu, bool edge) {
     Entry root;
     const Node* system = at(image, "Windows/System32");
     if (!system) fail("This edition is not a complete Windows.");
     files_by_type(root.path("Windows/System32"), *system);
     for (std::string part : kParts) {
+        if (const size_t i = part.find("{cpu}"); i != std::string::npos) part.replace(i, 5, cpu);
         if (const size_t i = part.find("{lang}"); i != std::string::npos) part.replace(i, 6, lang);
         if (const Node* n = at(image, part)) root.path(part).put(*n);
     }
@@ -202,7 +209,7 @@ Entry choose(const Node& image, const std::string& lang, bool edge) {
         for (const char* what : {"NTUSER.DAT", "AppData/Roaming/Microsoft"})
             if (const Node* n = at(image, std::string("Users/Default/") + what)) root.path(std::string(user) + what).put(*n);
 
-    common_controls(root, image, lang, "arm64", "Windows/System32");
+    common_controls(root, image, lang, cpu, "Windows/System32");
     choose_x86(root, image, lang);
     speech(root, image);
     // WPF looks for the lists of fonts that make up its own here on every 64-bit Windows.
@@ -297,7 +304,13 @@ int thread_count() {
 const Wim::Edition& edition(const Wim& wim, const char* index) {
     for (auto& e : wim.editions())
         if (e.index == std::atoi(index)) {
+            // The kernel runs the Windows of its own processor. On a computer of another kind this makes roots for both.
+#if defined(__linux__) && defined(__aarch64__)
             if (e.architecture != 12) fail("This edition is not for ARM64. PocketNT needs Windows 11 for Arm.");
+#elif defined(__linux__) && defined(__x86_64__)
+            if (e.architecture != 9) fail("This edition is not for x64. PocketNT needs Windows 11 for x64.");
+#endif
+            if (e.architecture != 12 && e.architecture != 9) fail("This edition is neither for ARM64 nor for x64.");
             return e;
         }
     fail("The image has no edition %s.", index);
@@ -308,7 +321,7 @@ void unpack(const Entry& root, const Wim& wim, const std::string& out, bool resu
 void install(const Wim& wim, const char* index, const std::string& out, bool edge) {
     const Wim::Edition& e = edition(wim, index);
     const std::unique_ptr<Node> image = wim.tree(e.index);
-    unpack(choose(*image, e.language.empty() ? "en-US" : e.language, edge), wim, out);
+    unpack(choose(*image, e.language.empty() ? "en-US" : e.language, e.architecture == 9 ? "amd64" : "arm64", edge), wim, out);
 }
 
 bool whole(const std::string& path, u64 size, const Sha1& hash) {
@@ -358,12 +371,39 @@ void add(const Wim& wim, const char* index, const std::string& out, const std::s
     unpack(root, wim, out);
 }
 
+// Some files of Windows have several names, as the libraries of .NET do in the GAC and beside the runtime, and the image says which.
+// They get them here too, where the file system and the system allow hard links. Android does not let apps make them: there each name
+// gets a copy. This takes the further names out of `files`.
+std::vector<std::pair<const Output*, std::string>> further_names(std::vector<std::unique_ptr<Output>>& files, const std::string& out) {
+    std::vector<std::pair<const Output*, std::string>> names;
+    const std::string one = out + "/.pntsetup-1", two = out + "/.pntsetup-2";
+    unlink(two.c_str());
+    const int fd = open(one.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd >= 0) close(fd);
+    const bool can = fd >= 0 && link(one.c_str(), two.c_str()) == 0;
+    unlink(one.c_str());
+    unlink(two.c_str());
+    if (!can) return names;
+    std::map<u64, const Output*> first;
+    std::set<const Node*> seen;
+    std::erase_if(files, [&](auto& f) {
+        // What the root has in two places and the image in one, as the user's folder, is not one file.
+        if (!f->node->link || !f->size || !seen.insert(f->node).second) return false;
+        const auto [it, fresh] = first.try_emplace(f->node->link, f.get());
+        if (fresh || !(it->second->node->hash == f->node->hash)) return false;
+        names.emplace_back(it->second, f->path);
+        return true;
+    });
+    return names;
+}
+
 void unpack(const Entry& root, const Wim& wim, const std::string& out, bool resume, const std::string& base) {
     std::vector<std::unique_ptr<Output>> files;
     lay_out(root, out, wim, files);
     if (resume) std::erase_if(files, [&](auto& f) {
         return whole(f->path, f->size, f->node->hash) || (!base.empty() && whole(base + f->path.substr(out.size()), f->size, f->node->hash));
     });
+    const auto names = further_names(files, out);
     u64 total = 0;
     for (auto& f : files) total += f->size;
     struct statvfs fs{};
@@ -400,6 +440,10 @@ void unpack(const Entry& root, const Wim& wim, const std::string& out, bool resu
     });
     for (auto& f : files)
         if (f->left) fail("The image is damaged: %s is not whole.", f->node->name.c_str());
+    for (auto& [f, name] : names) {
+        unlink(name.c_str());
+        if (link(f->path.c_str(), name.c_str()) != 0) fail("%s cannot be made: %s.", name.c_str(), std::strerror(errno));
+    }
 }
 
 // Compares by SHA-1 every file below `dir` that the image has too.

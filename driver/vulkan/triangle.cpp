@@ -1,5 +1,7 @@
 #include "triangle.hpp"
 
+#include "../common/vk_loader.hpp"
+
 #include "../gpu/spirv.hpp"
 
 #include <cstdio>
@@ -140,7 +142,7 @@ bool run_triangle_test(VkPhysicalDevice phys, TriangleTestPayload* out) {
         return fail("vkCreateDevice", r);
     }
 #ifdef __ANDROID__
-    if (!pnt_vk_load_device(dev)) {
+    if (!pnt_vk_loader::load_device(dev)) {
         if (out) out->vk_result = static_cast<i32>(VK_ERROR_INITIALIZATION_FAILED);
         return fail("load_device");
     }

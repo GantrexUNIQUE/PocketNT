@@ -1,5 +1,6 @@
 // A program started without an administrator's rights: what it is told about itself, and that its children are the same.
 #include <windows.h>
+#include <sddl.h>
 #include <winioctl.h>
 #include <winsafer.h>
 
@@ -63,10 +64,53 @@ static void start(HANDLE t, const wchar_t* what) {
     WaitForSingleObject(pi.hProcess, 20000);
 }
 
+// Nobody: what a thread is that hides who it is.
+static void anonymous() {
+    const BOOL ok = ImpersonateAnonymousToken(GetCurrentThread());
+    HANDLE t = nullptr;
+    const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t);
+    alignas(8) BYTE b[256];
+    DWORD n = 0, level = 9;
+    LPWSTR sid = nullptr;
+    if (GetTokenInformation(t, TokenUser, b, sizeof b, &n)) ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(b)->User.Sid, &sid);
+    GetTokenInformation(t, TokenImpersonationLevel, &level, sizeof level, &n);
+    RevertToSelf();
+    const BOOL again = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t);
+    printf("nobody: %d, a token %d, %ls, level %lu; afterwards %d, error %lu\n", ok, opened, sid ? sid : L"?", level, again, GetLastError());
+}
+
+// A token for the first thread of a child, as Chromium gives one to each of its children. This thread stays who it is: the thread
+// pool, which looks at the TEB for that, would not wait for anything any more.
+static void CALLBACK signals(void* event, BOOLEAN) {
+    SetEvent(event);
+}
+
+static void for_child(HANDLE token) {
+    wchar_t self[MAX_PATH], line[400];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    swprintf(line, 400, L"\"%ls\" quiet", self);
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    HANDLE copy = nullptr, wait = nullptr, ended = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    DuplicateTokenEx(token, TOKEN_ALL_ACCESS, nullptr, SecurityImpersonation, TokenImpersonation, &copy);
+    const BOOL started = CreateProcessW(nullptr, line, nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
+    const BOOL given = SetThreadToken(&pi.hThread, copy);
+    HANDLE t = nullptr;
+    const BOOL mine = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t);
+    SetLastError(0);
+    const BOOL waits = RegisterWaitForSingleObject(&wait, pi.hProcess, signals, ended, INFINITE, WT_EXECUTEONLYONCE);
+    const DWORD error = GetLastError();
+    ResumeThread(pi.hThread);
+    printf("a token for a child: started %d, given %d, mine %d; waits for it %d (error %lu), ended %d\n", started, given, mine, waits, error,
+           WaitForSingleObject(ended, 20000) == WAIT_OBJECT_0);
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     HANDLE t = nullptr;
     OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &t);
+    if (argc > 1 && argv[1][0] == 'q') return 0;
     if (argc > 1) {
         who(argv[1], t);
         asks(argv[1]);
@@ -90,4 +134,6 @@ int main(int argc, char** argv) {
          SaferComputeTokenFromLevel(l, nullptr, &safer, 0, nullptr);
     printf("a level for normal users: %d\n", ok);
     who("safer", safer);
+    anonymous();
+    for_child(t);
 }

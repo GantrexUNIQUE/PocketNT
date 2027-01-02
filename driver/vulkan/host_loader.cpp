@@ -1,9 +1,9 @@
 #include "host_loader.hpp"
 
 #ifdef __ANDROID__
-#include "../common/vk_loader.hpp"  // this fork's loader: Turnip from the APK, the phone's own driver otherwise
+#include "../common/vk_loader.hpp"
 #else
-#include <vulkan/vulkan.h>  // the computer's own libvulkan, linked
+#include <vulkan/vulkan.h>
 #endif
 
 #include <algorithm>
@@ -25,44 +25,33 @@ static bool make() {
     VkInstanceCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ci.pApplicationInfo = &app;
-#ifdef __ANDROID__
-    if (!vkCreateInstance) return false;
-#endif
     if (vkCreateInstance(&ci, nullptr, &g_instance) != VK_SUCCESS || !g_instance) return false;
 #ifdef __ANDROID__
-    if (!pnt_vk_load_instance(g_instance)) return false;
-    if (!vkEnumeratePhysicalDevices) return false;
+    if (!pnt_vk_loader::load_instance(g_instance)) return false;
 #endif
     uint32_t n = 0;
     return vkEnumeratePhysicalDevices(g_instance, &n, nullptr) == VK_SUCCESS && n;
 }
 
-bool host_start() {
+bool host_start(bool draws) {
 #ifdef __ANDROID__
-    if (!pnt_vk_load()) {
-        std::fprintf(stderr, "[pntvk] no Vulkan driver: %s\n", pnt_vk_error());
-        return false;
-    }
-    if (!make()) {
-        std::fprintf(stderr, "[pntvk] the driver %s makes no instance with a GPU\n", pnt_vk_driver_name());
-        return false;
-    }
-    return true;
-#else
+    if (!pnt_vk_loader::init(false, draws ? pnt_vk_loader::Use::Draw : pnt_vk_loader::Use::Ask)) return false;
+    if (make()) return true;
+    // One that was put in place of the phone's own does not take this GPU.
+    g_instance = VK_NULL_HANDLE;
+    if (!pnt_vk_loader::fallback_to_system("it has no GPU for Windows' Vulkan programs")) return false;
+#endif
     return make();
-#endif
 }
-
-HostCall host_call(const char* name) {
 #ifdef __ANDROID__
-    return reinterpret_cast<HostCall>(pnt_vk_gipa(g_instance, name));
+bool host_counted() { return pnt_vk_loader::counted(); }
+void host_settle(bool drew) { pnt_vk_loader::settle(drew); }
 #else
-    return reinterpret_cast<HostCall>(vkGetInstanceProcAddr(g_instance, name));
+bool host_counted() { return false; }
+void host_settle(bool) {}
 #endif
-}
-
+HostCall host_call(const char* name) { return reinterpret_cast<HostCall>(vkGetInstanceProcAddr(g_instance, name)); }
 void* host_instance() { return g_instance; }
-
 void host_describe() {
     uint32_t n = 1;
     VkPhysicalDevice d = VK_NULL_HANDLE;

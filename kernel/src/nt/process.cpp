@@ -267,7 +267,7 @@ static NTSTATUS query_remote_process(Process& p, u32 cls, u64 buf, u32 len, u32*
         case 0x14: return put_fixed<u32>(buf, len, ret, 32);
         case 0x1D: return put_fixed<u32>(buf, len, ret, 0);  // ProcessBreakOnTermination
         case 0x21: return put_fixed<u32>(buf, len, ret, 2);  // ProcessIoPriority: normal
-        case 0x22: return put_fixed<u32>(buf, len, ret, 0x0A);  // ProcessExecuteFlags: NX enabled, permanent
+        case 0x22: return put_fixed<u32>(buf, len, ret, execute_flags(p.image));  // ProcessExecuteFlags; a change stays in its own kernel
         case 0x27: return put_fixed<u32>(buf, len, ret, 5);  // ProcessPagePriority: normal
         case 0x31: return put_fixed<u64>(buf, len, ret, 0);  // ProcessConsoleHostProcess
         case 0x4B: return put_fixed<u32>(buf, len, ret, 0);  // ProcessSubsystemInformation: SubsystemInformationTypeWin32
@@ -424,7 +424,10 @@ NTSYS(NtQueryInformationProcess) {
         case 0x1B: return put_ustring_info(buf, len, ret, device_path(p.image_path));  // ProcessImageFileName
         case 0x1D: return put_fixed<u32>(buf, len, ret, 0);         // ProcessBreakOnTermination
         case 0x21: return put_fixed<u32>(buf, len, ret, 2);         // ProcessIoPriority: normal
-        case 0x22: return put_fixed<u32>(buf, len, ret, 0x0A);      // ProcessExecuteFlags: NX enabled, permanent
+        case 0x22: {  // ProcessExecuteFlags
+            const u32 changed = p.execute_flags;
+            return put_fixed<u32>(buf, len, ret, changed ? changed : execute_flags(p.image));
+        }
         case 0x24: return put_fixed<u32>(buf, len, ret, static_cast<u32>(p.pid * 0x9E3779B1u));  // ProcessCookie
         case 0x25: {  // ProcessImageInformation
             auto sec = AddressSpace::get().section_at(p.image_base);
@@ -539,6 +542,18 @@ NTSYS(NtSetInformationProcess) {
         if (is_self_process(c.arg(0))) process().error_mode = *gp<u32>(c.arg(2));
         return st::SUCCESS;
     }
+    // ProcessExecuteFlags (SetProcessDEPPolicy): only a 32-bit process changes them, and only until they are permanent. What Windows
+    // does with a value, as measured: the bits that allow handlers outside the images stay, and without DISABLE the process has ENABLE.
+    if (c.arg32(1) == 0x22 && is_self_process(c.arg(0))) {
+        auto& p = process();
+        if (!runs_x86(p.image)) return st::INVALID_PARAMETER;
+        if (c.arg32(3) != 4) return st::INFO_LENGTH_MISMATCH;
+        if (!AddressSpace::get().readable(c.arg(2), 4)) return st::ACCESS_VIOLATION;
+        const u32 now = p.execute_flags ? p.execute_flags.load() : execute_flags(p.image), value = *gp<u32>(c.arg(2));
+        if (now & 8) return st::ACCESS_DENIED;
+        p.execute_flags = (now & 0x30) | (value & 0x0D) | (value & 1 ? 0 : 2);
+        return st::SUCCESS;
+    }
     if (c.arg32(1) == 0x1F) {  // ProcessDebugFlags: 1 if what it starts is debugged, too
         if (c.arg32(3) != 4) return st::INFO_LENGTH_MISMATCH;
         if (!AddressSpace::get().readable(c.arg(2), 4)) return st::ACCESS_VIOLATION;
@@ -576,6 +591,51 @@ static HostThread thread_usage(Thread& th, u64& ended) {
     return t;
 }
 
+// Run in the target process: a remote TEB and its WOW64 CPU area are not addresses in the caller.
+NTSTATUS wow64_thread_context(Thread& th, u8* out) {
+    if (!g_wow) return st::NOT_SUPPORTED;
+    u32 flags;
+    std::memcpy(&flags, out, 4);
+    u32 where = CONTEXT_SERVICE_ACTIVE;
+    if (Context at; &th != t_self && flags & CONTEXT_EXCEPTION_REQUEST && nt_success(thread_context(th, at))) where = at.ContextFlags;
+    flags = context_flags(flags, where);
+    if (&th != t_self && cpu_x86_context(th, out)) {
+        std::memcpy(out, &flags, 4);
+        return st::SUCCESS;
+    }
+    std::lock_guard lk(wait_mutex());
+    if (th.exited || !th.teb) return st::THREAD_IS_TERMINATING;
+    const u64 cpu = *gp<u64>(th.teb + 0x1488);  // TlsSlots[WOW64_TLS_CPURESERVED]
+    if (!cpu || !AddressSpace::get().readable(cpu, 4 + kWow64ContextSize)) return st::NOT_SUPPORTED;
+    std::memcpy(out, gp<void>(cpu + 4), kWow64ContextSize);
+#ifdef __aarch64__
+    // Preserve upstream's WOW64 service-state reporting in the target address space.
+    u32 eip;
+    std::memcpy(&eip, out + 0xB8, 4);
+    const u32 gate = *gp<u32>(th.teb + *gp<i32>(th.teb + 0x180C) + 0xC0);
+    if (&th != t_self && gate && eip - gate >= 16) flags &= ~CONTEXT_SERVICE_ACTIVE;
+#endif
+    std::memcpy(out, &flags, 4);
+    return st::SUCCESS;
+}
+
+NTSTATUS set_wow64_thread_context(Thread& th, const u8* in) {
+    if (!g_wow) return st::NOT_SUPPORTED;
+    if (&th != t_self && cpu_set_x86_context(th, in)) return st::SUCCESS;
+    std::lock_guard lk(wait_mutex());
+    if (th.exited || !th.teb) return st::THREAD_IS_TERMINATING;
+    const u64 cpu = *gp<u64>(th.teb + 0x1488);
+    if (!cpu || !AddressSpace::get().writable(cpu, 4 + kWow64ContextSize)) return st::NOT_SUPPORTED;
+    u32 flags;
+    std::memcpy(&flags, in, 4);
+    static constexpr struct { u32 flag, at, end; } kParts[] = {
+        {1, 0xB4, 0xCC}, {2, 0x9C, 0xB4}, {4, 0x8C, 0x9C}, {8, 0x1C, 0x8C}, {0x10, 0x04, 0x1C}, {0x20, 0xCC, kWow64ContextSize}};
+    for (auto& part : kParts)
+        if (flags & part.flag) std::memcpy(gp<void>(cpu + 4 + part.at), in + part.at, part.end - part.at);
+    *gp<u16>(cpu) |= 1;  // WOW64_CPURESERVED_FLAG_RESET_STATE
+    return st::SUCCESS;
+}
+
 NTSYS(NtQueryInformationThread) {
     NTSTATUS s;
     if (c.arg32(1) == 0x11 && !nt_success(s = check_answer(c, 1))) return s;  // ThreadHideFromDebugger
@@ -593,26 +653,24 @@ NTSYS(NtQueryInformationThread) {
                 u64 UniqueProcess, UniqueThread;
                 u64 AffinityMask;
                 int32_t Priority, BasePriority;
-            } tbi{th->exit_status, 0, th->teb, th->remote ? th->remote->pid : process().pid, th->tid,
+            } tbi{th->status(), 0, th->teb, th->remote ? th->remote->pid : process().pid, th->tid,
                   affinity_mask(), 8, 0};
             return put_fixed(buf, len, ret, tbi);
         }
-        case 0x1D: {  // ThreadWow64Context: wow64.dll keeps what the 32-bit code had when it last called, behind a machine word
-            constexpr u32 kSize = 0x2CC;  // WOW64_CONTEXT
-            if (!g_wow || th->remote) return st::NOT_SUPPORTED;
-            if (len != kSize) return st::INFO_LENGTH_MISMATCH;
-            if (th.get() != t_self && AddressSpace::get().writable(buf, kSize) && cpu_x86_context(*th, gp<u8>(buf))) {
-                if (ret) *ret = kSize;
-                return st::SUCCESS;
-            }
-            std::lock_guard lk(wait_mutex());
-            if (!th->teb) return st::THREAD_IS_TERMINATING;
-            const u64 cpu = *gp<u64>(th->teb + 0x1488);  // TlsSlots[WOW64_TLS_CPURESERVED]
-            if (!cpu || !AddressSpace::get().readable(cpu, 4 + kSize)) return st::NOT_SUPPORTED;
-            const u32 flags = *gp<u32>(buf);
-            std::memcpy(gp<void>(buf), gp<void>(cpu + 4), kSize);
-            *gp<u32>(buf) = flags;
-            if (ret) *ret = kSize;
+        case 0x1D: {  // ThreadWow64Context
+            if (len != kWow64ContextSize) return st::INFO_LENGTH_MISMATCH;
+            if (!AddressSpace::get().writable(buf, len)) return st::ACCESS_VIOLATION;
+            if (th->remote) {
+                ke::Message q, a;
+                q.op = RpcOp::GetWow64ContextThread;
+                q.a[0] = th->tid;
+                q.a[1] = *gp<u32>(buf);
+                if (!ke::call(th->remote->host_pid, q, a)) return st::PROCESS_IS_TERMINATING;
+                if (!nt_success(a.status)) return a.status;
+                if (a.data.size() != kWow64ContextSize) return st::UNSUCCESSFUL;
+                std::memcpy(gp<void>(buf), a.data.data(), len);
+            } else if (!nt_success(s = wow64_thread_context(*th, gp<u8>(buf)))) return s;
+            if (ret) *ret = kWow64ContextSize;
             return st::SUCCESS;
         }
         case 1: {  // ThreadTimes {created, exited, kernel, user}
@@ -681,8 +739,9 @@ NTSYS(NtQueryInformationThread) {
 }
 
 void impersonate_as(Thread& th, std::shared_ptr<Object> token) {
-    // Some look at TEB.IsImpersonating instead of asking for the token.
-    if (std::lock_guard lk(wait_mutex()); th.teb && AddressSpace::get().readable(th.teb, 0x17A0)) {
+    // Some look at TEB.IsImpersonating instead of asking for the token. A thread of another process has its TEB there: at the same
+    // address here is one of ours, and Chromium gives a token to each child it starts.
+    if (std::lock_guard lk(wait_mutex()); !th.remote && th.teb && AddressSpace::get().readable(th.teb, 0x17A0)) {
         *gp<u32>(th.teb + 0x179C) = token != nullptr;
         if (g_wow) *gp<u32>(th.teb + kWowTeb + 0xF9C) = token != nullptr;
     }
@@ -716,21 +775,18 @@ NTSYS(NtSetInformationThread) {
             if (cells) *gp<u64>(cells + u64(i) * 8) = 0;
         }
     }
-    if (c.arg32(1) == 0x1D) {  // ThreadWow64Context: the registers its 32-bit code goes on with
-        constexpr u32 kSize = 0x2CC;
-        if (!g_wow || th->remote) return st::NOT_SUPPORTED;
-        if (c.arg32(3) != kSize) return st::INFO_LENGTH_MISMATCH;
-        if (th.get() != t_self && AddressSpace::get().readable(c.arg(2), kSize) && cpu_set_x86_context(*th, gp<u8>(c.arg(2)))) return st::SUCCESS;
-        std::lock_guard lk(wait_mutex());
-        if (!th->teb) return st::THREAD_IS_TERMINATING;
-        const u64 cpu = *gp<u64>(th->teb + 0x1488), from = c.arg(2);
-        if (!cpu || !AddressSpace::get().writable(cpu, 4 + kSize)) return st::NOT_SUPPORTED;
-        static constexpr struct { u32 flag, at, end; } kParts[] = {
-            {1, 0xB4, 0xCC}, {2, 0x9C, 0xB4}, {4, 0x8C, 0x9C}, {8, 0x1C, 0x8C}, {0x10, 0x04, 0x1C}, {0x20, 0xCC, kSize}};
-        for (auto& part : kParts)
-            if (*gp<u32>(from) & part.flag) std::memcpy(gp<void>(cpu + 4 + part.at), gp<void>(from + part.at), part.end - part.at);
-        *gp<u16>(cpu) |= 1;  // WOW64_CPURESERVED_FLAG_RESET_STATE
-        return st::SUCCESS;
+    if (c.arg32(1) == 0x1D) {  // ThreadWow64Context
+        if (c.arg32(3) != kWow64ContextSize) return st::INFO_LENGTH_MISMATCH;
+        if (!AddressSpace::get().readable(c.arg(2), kWow64ContextSize)) return st::ACCESS_VIOLATION;
+        if (th->remote) {
+            ke::Message q, a;
+            q.op = RpcOp::SetWow64ContextThread;
+            q.a[0] = th->tid;
+            q.data.assign(gp<char>(c.arg(2)), kWow64ContextSize);
+            if (!ke::call(th->remote->host_pid, q, a)) return st::PROCESS_IS_TERMINATING;
+            return a.status;
+        }
+        return set_wow64_thread_context(*th, gp<u8>(c.arg(2)));
     }
     if (c.arg32(1) == 0x11) {  // ThreadHideFromDebugger: there is nothing to give, and programs ask later whether it is set
         if (c.arg32(3) != 0) return st::INFO_LENGTH_MISMATCH;
@@ -806,7 +862,7 @@ NTSYS(NtRaiseException) {
     if (debug_notify_exception(c.uc, rec, true)) {
         return st::SUCCESS;
     }
-    if (g_verbose >= 1)
+    if (log_again(rec.ExceptionAddress))
         logf("[exception] raised %08x at %llx", rec.ExceptionCode, (unsigned long long)rec.ExceptionAddress);
     crash_seen(c.uc, rec);
     raise_exception(c.uc, rec);
@@ -829,7 +885,7 @@ NTSYS(NtGetContextThread) {
         if (!nt_success(a.status)) return a.status;
         if (a.data.size() < sizeof(Context)) return st::UNSUCCESSFUL;
         std::memcpy(out, a.data.data(), sizeof(Context));
-        out->ContextFlags = flags;
+        out->ContextFlags = context_flags(flags, out->ContextFlags);
         return st::SUCCESS;
     }
     auto* out = gp<Context>(c.arg(1));
@@ -838,11 +894,12 @@ NTSYS(NtGetContextThread) {
     if (th.get() != c.th) {
         s = thread_context(*th, cur);
         if (!nt_success(s)) return s;
-        cur.ContextFlags = flags;
+        cur.ContextFlags = context_flags(flags, cur.ContextFlags);
         std::memcpy(out, &cur, sizeof(cur));
         return st::SUCCESS;
     }
     write_context(c.uc, c.arg(1), flags, st::SUCCESS);  // what the caller sees after the call returns
+    out->ContextFlags = context_flags(flags, CONTEXT_SERVICE_ACTIVE);
     return st::SUCCESS;
 }
 
@@ -969,9 +1026,10 @@ constexpr u32 THREAD_CREATE_FLAGS_CREATE_SUSPENDED = 0x1;
 
 NTSYS(NtCreateThreadEx) {
     if (auto rp = remote_process(c.arg(3))) {
-        // Only for its debugger, which breaks into it this way: a thread of another process does not say when it ends yet, so that who
-        // waits for it would wait until the process ends.
-        if (debugger_of(*rp).host != getpid()) return st::NOT_SUPPORTED;
+        HandleEntry e;
+        if (!handles().entry(c.arg(3), e)) return st::INVALID_HANDLE;
+        static constexpr u32 kProcess[] = {0x120410, 0x120BEA, 0x120001, 0x1FFFFF};
+        if (!(e.access & 0x02000000) && !(generic_rights(e.access, kProcess) & 2 /*PROCESS_CREATE_THREAD*/)) return st::ACCESS_DENIED;
         u64 start = c.arg(4), param = c.arg(5);
         u32 flags = c.arg32(6);
         u64 reserve = c.arg(9), commit = c.arg(8);
@@ -986,7 +1044,9 @@ NTSYS(NtCreateThreadEx) {
         if (!nt_success(a.status)) return a.status;
         u64 tid = a.a[0];
         u64 teb = a.a[1];
-        auto th = remote_thread(rp, tid);
+        auto object = ke::receive_cell(a.a[2]);
+        if (!object || object->type != ObjType::Thread) return st::UNSUCCESSFUL;
+        auto th = std::static_pointer_cast<Thread>(object);
         th->teb = teb;
         th->start = start;
         put_word(c.arg(0), handles().insert(th, c.arg32(1) ? c.arg32(1) : 0x1FFFFF, handle_attributes(c.arg(2))));
@@ -1124,7 +1184,7 @@ static NTSTATUS queue_apc(Call& c, u64 h, u64 routine, u64 a1, u64 a2, u64 a3) {
     if (!th) return s;
     std::lock_guard lk(wait_mutex());
     th->apcs.push_back(Apc{routine, a1, a2, a3});
-    wake_waiters();
+    wake_thread(*th);
     return st::SUCCESS;
 }
 
@@ -1156,7 +1216,7 @@ NTSYS(NtAlertThread) {
     if (!th) return s;
     std::lock_guard lk(wait_mutex());
     th->alerted = true;
-    wake_waiters();
+    wake_thread(*th);
     return st::SUCCESS;
 }
 

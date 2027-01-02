@@ -402,6 +402,7 @@ void stop_other_threads() {
         std::lock_guard lk(wait_mutex());
         th->exit_status = process().exit_status;
         th->exited = true;
+        ke::thread_exited(*th);
         wake_waiters();
     }
 }
@@ -414,10 +415,10 @@ static void update_control(Thread& th) { th.control.store(th.suspend_count > 0 |
 bool ends_in_call(const Thread& th) { return th.ending && !translating(th, th.in_call.load()); }
 
 // This thread is about to run its program again at uc: what others asked for happens first.
-static void obey(Thread* th, ucontext_t* uc) {
+static void obey(Thread* th, ucontext_t* uc, bool after_call) {
     {
         std::unique_lock lk(wait_mutex());
-        cpu_going_to_translator(uc);
+        if (cpu_going_to_translator(uc)) after_call = false;
         if (translating(*th, uc)) {
             const auto now = std::chrono::steady_clock::now();
             if (th->rung == decltype(now){}) th->rung = now;
@@ -427,6 +428,7 @@ static void obey(Thread* th, ucontext_t* uc) {
             }
         }
         th->halted = uc;
+        th->halted_after_call = after_call;
         wait_cv().notify_all();
         while (th->suspend_count > 0 && !th->ending) wait_cv().wait(lk);
         th->halted = nullptr;
@@ -490,6 +492,8 @@ static bool current_context(Thread& th, Context& out) {
     else if (!th.started) out = th.first;
     else return false;
     if (th.set_context) merge_context(*th.set_context, out);
+    if (!uc) out.ContextFlags |= CONTEXT_EXCEPTION_ACTIVE;
+    else if (!th.halted || th.halted_after_call) out.ContextFlags |= CONTEXT_SERVICE_ACTIVE;
     return true;
 }
 
@@ -499,7 +503,12 @@ NTSTATUS thread_context(Thread& th, Context& out) {
     if (th.exited) return st::THREAD_IS_TERMINATING;
     bool running = th.suspend_count == 0;
     if (running) ++th.suspend_count, update_control(th);
-    bool ok = stop_thread(th, lk, 1000) && current_context(th, out);
+    // It may come to the end of its call between the two, which needs no lock, and is then on its way to where it stops.
+    bool ok = false;
+    while (!ok && stop_thread(th, lk, 1000)) {
+        if (ok = current_context(th, out); ok || th.exited) break;
+        wait_cv().wait_for(lk, std::chrono::milliseconds(1));
+    }
     if (running && --th.suspend_count == 0) let_go(th);
     return ok ? st::SUCCESS : st::UNSUCCESSFUL;
 }
@@ -538,6 +547,7 @@ void terminate_thread(const std::shared_ptr<Thread>& th, u32 status) {
     // It is in a system call that nothing ends. It stays there and never returns to its program.
     th->exit_status = status;
     th->exited = true;
+    ke::thread_exited(*th);
     wake_waiters();
     lk.unlock();
     ke::thread_ended(th->tid);
@@ -560,7 +570,7 @@ static void on_sigsys(int, siginfo_t* si, void* ucv) {
     if (Thread* th = t_self) {
         // Whoever suspends it takes in_call for a sign that it will look here.
         th->in_call.store(nullptr);
-        if (th->control.load()) obey(th, uc);
+        if (th->control.load()) obey(th, uc, true);
         cpu_before_return(uc);
     }
 }
@@ -574,7 +584,7 @@ static void on_stop(int, siginfo_t*, void* ucv) {
     if (!in_program) return;
     cpu_leave_patches(uc, false);
     if (stopped()) park();
-    if (t_self && t_self->control.load()) obey(t_self, uc), cpu_after_stop(uc);
+    if (t_self && t_self->control.load()) obey(t_self, uc, false), cpu_after_stop(uc);
 }
 
 // ---- seccomp ------------------------------------------------------------------------------
@@ -744,6 +754,7 @@ void run_initial_thread(Thread* th, const Context& ctx) {
         th->used = used;
         th->ended = std::max(shown_time_100ns(), used.created);  // a short one may begin after the time that is shown
         th->exited = true;
+        ke::thread_exited(*th);
         wake_waiters();
     }
     // Linux shows a process whose main thread has ended as dead, though the rest of it lives on:

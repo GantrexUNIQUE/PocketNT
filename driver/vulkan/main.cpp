@@ -489,8 +489,8 @@ struct VulkanDaemon final : ControlHandler, Backend {
         }
 
 #ifdef __ANDROID__
-        if (!pnt_vk_load()) {
-            if (probe) std::printf("no: %s\n", pnt_vk_error());
+        if (!pnt_vk_loader::init(probe, probe ? pnt_vk_loader::Use::Test : pnt_vk_loader::Use::Draw)) {
+            if (probe) std::printf("no: %s\n", pnt_vk_loader::last_error());
             return false;
         }
         std::vector<VkPhysicalDevice> devs;
@@ -523,10 +523,10 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 if (probe) std::puts("no: vkCreateInstance failed");
                 return false;
             }
-            if (!pnt_vk_load_instance(instance)) {
+            if (!pnt_vk_loader::load_instance(instance)) {
                 if (vkDestroyInstance) vkDestroyInstance(instance, nullptr);
                 instance = VK_NULL_HANDLE;
-                if (probe) std::printf("no: %s\n", pnt_vk_error());
+                if (probe) std::printf("no: %s\n", pnt_vk_loader::last_error());
                 return false;
             }
 
@@ -591,18 +591,9 @@ struct VulkanDaemon final : ControlHandler, Backend {
         devs.resize(dev_count);
 #endif
 
-#ifdef __ANDROID__
-        auto p_ext_buf_props = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
-            pnt_vk_gipa(instance, "vkGetPhysicalDeviceExternalBufferProperties"));
-        auto p_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
-            pnt_vk_gipa(instance, "vkGetPhysicalDeviceFeatures2"));
-        auto p_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
-            pnt_vk_gipa(instance, "vkGetPhysicalDeviceProperties2"));
-#else
         PFN_vkGetPhysicalDeviceExternalBufferProperties p_ext_buf_props = vkGetPhysicalDeviceExternalBufferProperties;
         PFN_vkGetPhysicalDeviceFeatures2 p_features2 = vkGetPhysicalDeviceFeatures2;
         PFN_vkGetPhysicalDeviceProperties2 p_props2 = vkGetPhysicalDeviceProperties2;
-#endif
 
         for (VkPhysicalDevice pd : devs) {
             auto st = std::make_shared<PhysicalDeviceState>();
@@ -742,7 +733,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             std::printf("gpu %s\nvulkan %u.%u.%u\ndevices %zu\nusing %s\n",
                         first ? first->props.deviceName : "unknown",
                         VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v),
-                        physical_handles.size(), pnt_vk_driver_name());
+                        physical_handles.size(), pnt_vk_loader::driver_path());
 #else
             std::printf("gpu %s\nvulkan %u.%u.%u\ndevices %zu\n",
                         first ? first->props.deviceName : "unknown",
@@ -1205,7 +1196,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
             VkDevice dev = VK_NULL_HANDLE;
             if (vkCreateDevice(pd->device, &dci, nullptr, &dev) != VK_SUCCESS || dev == VK_NULL_HANDLE) return -1;
 #ifdef __ANDROID__
-            if (!pnt_vk_load_device(dev)) return -1;
+            if (!pnt_vk_loader::load_device(dev)) return -1;
 #endif
             auto st = std::make_shared<LogicalDeviceState>();
             st->device = dev;
@@ -1385,7 +1376,7 @@ struct VulkanDaemon final : ControlHandler, Backend {
                 std::fflush(stderr);
             }
 #ifdef __ANDROID__
-            if (!pnt_vk_load_device(dev)) {
+            if (!pnt_vk_loader::load_device(dev)) {
                 std::fprintf(stderr, "[vk] CreateDeviceEx: load_device failed\n");
                 vkDestroyDevice(dev, nullptr);
                 return -1;

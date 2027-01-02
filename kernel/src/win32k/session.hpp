@@ -29,7 +29,7 @@ void session_init(int screen_w, int screen_h, const std::string& socket, const s
 u32 session_processors(u32 found);
 // Descriptors of the session that a child kernel keeps (fixed numbers).
 constexpr int kSessionFd = 180, kLivenessFd = 181, kFrameFd = 182, kSoundFd = 183, kZygoteFd = 184, kTimeFd = 185,
-              kSessionFdEnd = 186;
+              kCameraFd = 186, kSessionFdEnd = 187;
 // After AddressSpace::init: records the mapping, so Windows code sees it as memory.
 void session_register();
 
@@ -133,7 +133,7 @@ enum Slot {
     SLOT_CURSORS, SLOT_INPUT, SLOT_CARET, SLOT_ACCELS, SLOT_SCROLL, SLOT_CLIPBOARD, SLOT_DISPLAY, SLOT_HOOKS, SLOT_MSGMAPS,
     SLOT_SOCKETS, SLOT_KE, SLOT_ALPC, SLOT_REGISTRY, SLOT_LOGONS, SLOT_SESSION_DIBS, SLOT_API_HOOK, SLOT_PROC_HANDLES,
     SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO, SLOT_PIPES, SLOT_PIPE_WRITES, SLOT_DEVICES, SLOT_PADS, SLOT_GPU_STATS,
-    SLOT_KEYBOARD, SLOT_COUNT,
+    SLOT_KEYBOARD, SLOT_TOUCH, SLOT_COUNT,
 };
 u64& session_slot(int i);
 template <typename T>

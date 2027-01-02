@@ -1,5 +1,6 @@
 // PocketNT's shell: the desktop that shell32 provides, and a taskbar. The taskbar of Windows 11 is an
 // app package that needs the whole app platform, and Explorer does not start as the shell without it.
+#include "carry.hpp"
 #include "files.hpp"
 #include "logon.hpp"
 #include "native.hpp"
@@ -361,6 +362,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR line, int) {
     int count = 0;
     wchar_t **args = CommandLineToArgvW(GetCommandLineW(), &count);
     if (args && count == 4 && !wcscmp(args[1], L"android")) return ui::to_android(args[2], args[3]) ? 0 : 1;  // open|share PATH
+    if (args && count == 4 && !wcscmp(args[1], L"carry")) return carry::run(_wtoi(args[2]), args[3]);
     if (args && count == 3 && !wcscmp(args[1], L"pin")) return programs::pin(args[2]);
     if (args && count >= 3 && !wcscmp(args[1], L"run")) return run(args[2], args + 3, count - 3);
     if (args && count == 3 && !wcscmp(args[1], L"start")) return start(args[2]);

@@ -47,6 +47,8 @@ struct Port {
     bool disconnected = false;
     u64 context = 0;  // PortContext, the server's name for a client; both ends keep it
     u32 flags = 0;
+    i32 owner_account = -1;  // creating process's primary user; no user for a kernel stand-in
+    bool paired_owner = false;  // an accept on this request's own listener established both communication endpoints
     u32 server_session = 0;  // owner of the connection port, independent of impersonation
     u64 max_message = 0;
     sdeque<AlpcMessage*> queue;
@@ -114,6 +116,7 @@ constexpr u16 LPC_REQUEST = 1, LPC_REPLY = 2, LPC_DATAGRAM = 3, LPC_PORT_CLOSED 
 constexpr u32 ALPC_MSGFLG_RELEASE_MESSAGE = 0x10000, ALPC_MSGFLG_SYNC_REQUEST = 0x20000,
               ALPC_MSGFLG_WAIT_ALERTABLE = 0x200000;
 constexpr u32 RESERVE = 0x80000000;  // in a message's identity: what follows is not one, but one of the port's reserves
+constexpr u32 WAITABLE_PORT = 0x40000;  // in ALPC_PORT_ATTRIBUTES.Flags: threads and wait packets can wait for it. CoreMessaging.dll's are
 constexpr u32 PORT_INDIRECT_HANDLES = 0x2000000;  // in ALPC_PORT_ATTRIBUTES.Flags
 constexpr u32 ALPC_SYNC_CONNECTION = 0x20000;
 
@@ -771,9 +774,11 @@ NTSTATUS wait_until(Call& c, u64 timeout_ptr, bool alertable, F ready) {
             return st::USER_APC;
         }
         if (timed && Clock::now() >= deadline) return st::TIMEOUT;
+        if (alertable && c.th) c.th->waits_for_mail = true;
         lk.unlock();
         ke::wait_mail(seen, timed ? &deadline : nullptr);
         lk.lock();
+        if (c.th) c.th->waits_for_mail = false;
     }
 }
 
@@ -811,7 +816,7 @@ NTSTATUS send_message(Port* p, u32 flags, u64 send, u64 attrs, u32& wait_id) {
             wake_self();
             return st2::REQUEST_CANCELED;
         }
-        m->type = flags & ALPC_MSGFLG_SYNC_REQUEST ? LPC_REQUEST : LPC_REPLY;
+        m->type = flags & ALPC_MSGFLG_RELEASE_MESSAGE ? LPC_REPLY : LPC_REQUEST;  // one that can be answered again is a request
     } else {
         // A server that sends to its connection port writes to itself: it wakes one of its threads.
         Port* client = p->kind == Port::Server ? p->peer : p;
@@ -1076,6 +1081,7 @@ NTSTATUS connect(Call& c, u64 out, const std::u16string& name, u64 port_attrs, u
     Port* p;
     u32 id;
     wait_for_service(name);
+    const auto owner = process_token()->account;
     {
         std::lock_guard lk(wait_mutex());
         Guard g;
@@ -1091,6 +1097,7 @@ NTSTATUS connect(Call& c, u64 out, const std::u16string& name, u64 port_attrs, u
         p->pid = process().pid;
         p->tid = c.th->tid;
         p->token = token_state(effective_token().get());
+        p->owner_account = static_cast<i32>(owner);
         if (port_attrs) {
             p->flags = *gp<u32>(port_attrs);
             p->dynamic = *gp<u8>(port_attrs + 0xC);  // SecurityQos.ContextTrackingMode
@@ -1252,12 +1259,14 @@ NTSYS(NtAlpcCreatePort) {
     std::u16string path;
     NTSTATUS s = object_path(c.arg(1), path);
     if (!nt_success(s)) return s;
+    const auto owner = process_token()->account;
     std::lock_guard lk(wait_mutex());
     Guard g;
     if (!path.empty() && ke::find_name(path)) return st::OBJECT_NAME_COLLISION;
     Port* p = shm_new<Port>();
     p->pid = process().pid;
     p->server_session = process().session;
+    p->owner_account = static_cast<i32>(owner);
     if (u64 a = c.arg(2)) {
         p->flags = *gp<u32>(a);
         p->max_message = *gp<u64>(a + 0x10);
@@ -1294,6 +1303,9 @@ NTSYS(NtAlpcAcceptConnectPort) {
     NTSTATUS s = gather(msg, c.arg(7), o, short_message(c.arg32(2)));
     if (!nt_success(s)) return s;
     u32 id = message_id(msg, short_message(c.arg32(2)));
+    NTSTATUS listener_status;
+    const auto listener = port_of(c.arg(1), listener_status);
+    const auto owner = process_token()->account;
     auto request = [&]() -> AlpcMessage* {
         auto it = alpc().messages.find(id);
         return it == alpc().messages.end() || (it->second->type & 0xFFF) != LPC_CONNECTION_REQUEST ? nullptr : it->second;
@@ -1313,6 +1325,8 @@ NTSYS(NtAlpcAcceptConnectPort) {
             p->context = client->context = c.arg(5);
             p->peer = client;
             client->peer = p;
+            p->owner_account = static_cast<i32>(owner);
+            p->paired_owner = client->paired_owner = listener && listener->port && listener->port == client->connection;
             client->refs++;
             p->refs++;
             if (u64 a = c.arg(4)) {
@@ -1342,24 +1356,6 @@ NTSYS(NtAlpcAcceptConnectPort) {
     return st::SUCCESS;
 }
 
-// What one of the kernel's own ports still has to say after NtAlpcDisconnectPort.
-bool read_closing(Call& c, PortObject& po) {
-    const u64 recv = c.arg(4);
-    {
-        std::lock_guard lk(wait_mutex());
-        if (!recv || !po.closing) return false;
-        po.closing = false;
-    }
-    Incoming in;
-    in.pid = process().pid;
-    in.tid = c.th->tid;
-    in.data.assign(pm::Size, 0);
-    in.data[pm::TotalLength] = pm::Size;
-    in.data[pm::Type] = LPC_PORT_CLOSED;
-    give(nullptr, in, recv, c.arg(6), short_message(c.arg32(1)));
-    return true;
-}
-
 // NtAlpcSendWaitReceivePort(PortHandle, Flags, SendMessage, SendMessageAttributes, ReceiveMessage,
 //                           BufferLength, ReceiveMessageAttributes, Timeout)
 NTSYS(NtAlpcSendWaitReceivePort) {
@@ -1367,7 +1363,8 @@ NTSYS(NtAlpcSendWaitReceivePort) {
     auto po = port_of(c.arg(0), s);
     if (!po) return s;
     if (!po->port) {
-        if (!c.arg(2) && read_closing(c, *po)) return st::SUCCESS;
+        if (!c.arg(2) && po->completion) return st::UNSUCCESSFUL;  // nothing ever arrives there, and nobody waits for it, as below
+        if (c.arg(2) && (c.arg32(1) & ALPC_MSGFLG_SYNC_REQUEST)) po->answers++;
         return po->pdc ? pdc_send(c) : po->sessions ? sessions_send(c) : po->dwm ? dwm_send(c) : po->monitor ? monitor_send(c) : csr_send(c);
     }
     Port* p = po->port;
@@ -1407,9 +1404,9 @@ NTSYS(NtAlpcSendWaitReceivePort) {
                     result = st2::PORT_DISCONNECTED;
                     return true;
                 }
-                // A port whose messages are announced at a completion port has them fetched, and nobody waits here, whatever the
-                // timeout: another thread may have been faster.
-                if (po->completion) {
+                // A port whose messages are announced, at a completion port or to who waits for the port itself, has them fetched, and
+                // nobody waits here, whatever the timeout: another thread may have been faster.
+                if (po->completion || (p->flags & WAITABLE_PORT)) {
                     result = st::UNSUCCESSFUL;
                     return true;
                 }
@@ -1457,17 +1454,8 @@ NTSYS(NtAlpcDisconnectPort) {
     NTSTATUS s;
     auto po = port_of(c.arg(0), s);
     if (!po) return s;
+    if (!po->port) return st::SUCCESS;  // who disconnects gets no message of it
     std::lock_guard lk(wait_mutex());
-    if (!po->port) {
-        // The only message that ever arrives at one of the kernel's own. umpdc waits for it, when a program no longer wants to
-        // know that the system sleeps.
-        if (po->announced) return st::SUCCESS;
-        po->announced = 1;
-        po->closing = true;
-        if (po->completion) iocp_post(po->completion.get(), po->key, 0, 0, 0);
-        wake_self();
-        return st::SUCCESS;
-    }
     Guard g;
     disconnect(po->port);
     wake_self();
@@ -1550,7 +1538,13 @@ NTSYS(NtAlpcQueryInformation) {
     u32* ret = out_ptr<u32>(c.arg(4));
     NTSTATUS s = st::SUCCESS;
     std::shared_ptr<PortObject> po;
-    if (c.arg(0)) {
+    if (cls == 3 && c.arg(0)) {
+        HandleEntry e;
+        if (!handles().entry(c.arg(0), e)) return st::INVALID_HANDLE;
+        if (e.obj->type != ObjType::Port) return st::OBJECT_TYPE_MISMATCH;
+        if (!(e.access & 0x20000)) return st::ACCESS_DENIED;  // READ_CONTROL
+        po = std::static_pointer_cast<PortObject>(e.obj);
+    } else if (c.arg(0)) {
         po = port_of(c.arg(0), s);
         if (!po) return s;
     }
@@ -1559,12 +1553,47 @@ NTSYS(NtAlpcQueryInformation) {
             if (len < 0x10 || !po) return st::INFO_LENGTH_MISMATCH;
             const Port* p = po->port;
             *gp<u32>(info) = p ? p->flags : 0;
-            // How many messages came, the answers to synchronous requests too. rpcrt4 and umpdc free what they have for a
-            // port once they have seen as many.
-            *gp<u32>(info + 4) = p ? p->arrivals + p->answers : po->announced;
+            // How many messages came, the answers to the connection and to synchronous requests too. rpcrt4 and umpdc free what
+            // they have for a port once they have seen as many.
+            *gp<u32>(info + 4) = p ? p->arrivals + p->answers : po->answers.load();
             *gp<u64>(info + 8) = p ? p->context : 0;
             if (ret) *ret = 0x10;
             return st::SUCCESS;
+        }
+        case 3: {  // AlpcConnectedSIDInformation: compare the supplied SID; no SID or bytes are returned.
+            if (!po || !info) return st::INVALID_PARAMETER;
+            if (ret) {
+                if (!AddressSpace::get().writable(c.arg(4), sizeof(*ret))) return st::ACCESS_VIOLATION;
+                const u32 zero = 0;
+                std::memcpy(ret, &zero, sizeof(zero));  // ReturnLength may itself be unaligned.
+            }
+            // The SID is self-describing; Windows does not use the Length argument for this class.
+            if (!AddressSpace::get().readable(info, 8)) return st::ACCESS_VIOLATION;
+            if (info & 3) return st::DATATYPE_MISALIGNMENT;
+            u8 header[8];
+            std::memcpy(header, gp<void>(info), sizeof(header));
+            if (header[0] != 1 || header[1] > 15) return 0xC0000078;  // STATUS_INVALID_SID
+            const u32 bytes = 8 + 4 * header[1];
+            if (!AddressSpace::get().readable(info, bytes)) return st::ACCESS_VIOLATION;
+            u8 caller[68];
+            std::memcpy(caller, header, 8);
+            std::memcpy(caller + 8, gp<void>(info + 8), bytes - 8);
+            i32 account;
+            {
+                Guard g;
+                const Port* p = po->port;
+                if (!p) return st::NOT_SUPPORTED;
+                const Port* peer = p->kind == Port::Connection ? p : p->peer;
+                if (!peer || !peer->cell) return st2::PORT_DISCONNECTED;
+                if (p->kind != Port::Connection &&
+                    (!p->paired_owner || !peer->paired_owner || peer->peer != p || peer->connection != p->connection ||
+                     peer->kind != (p->kind == Port::Client ? Port::Server : Port::Client))) return st::NOT_SUPPORTED;
+                account = peer->owner_account;
+            }
+            if (account < 0 || account > static_cast<i32>(Account::Anonymous)) return st::NOT_SUPPORTED;
+            alignas(u32) u8 sid[32];
+            const u32 size = write_account_sid(reinterpret_cast<u64>(sid), static_cast<Account>(account));
+            return size == bytes && !std::memcmp(sid, caller, size) ? st::SUCCESS : 0xC00002A0;  // STATUS_SERVER_SID_MISMATCH
         }
         case 12: {  // AlpcServerSessionInformation {SessionId, ProcessId}
             if (len < 8 || !po) return st::INFO_LENGTH_MISMATCH;
@@ -1702,8 +1731,8 @@ NTSYS(NtAlpcDeletePortSection) { return st::SUCCESS; }
 // NtAlpcCreateSectionView(PortHandle, Flags, ALPC_DATA_VIEW_ATTR {Flags, SectionHandle, ViewBase, ViewSize})
 NTSYS(NtAlpcCreateSectionView) {
     NTSTATUS s;
-    auto po = port_of(c.arg(0), s);
-    if (!po || !po->port) return s;
+    auto po = port_of(c.arg(0), s);  // the kernel's own ports take views as well: that of the desktop window manager gets pictures in them
+    if (!po) return s;
     const Attribute a{c.arg(2), false, programs_own(c.arg(2))};
     u64 size = align_up(a.wide(0x18), kPage);
     if (!size || size > (64u << 20)) return st::INVALID_PARAMETER;

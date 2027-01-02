@@ -481,4 +481,5 @@
     <string name="test_missing">The speed test is not installed in this build.</string>
     <string name="gl_driver_off_about">The phone\\\'s OpenGL, as before</string>
     <string name="gl_driver_freedreno_about">The Freedreno zip inside this app: Mesa\\\'s OpenGL</string>
+    <string name="help_logs_off">关闭所有日志（游戏最快）</string>
 </resources>

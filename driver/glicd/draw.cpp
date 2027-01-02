@@ -344,7 +344,17 @@ void constants(Context& c, Device& d, const Values& values, bool swizzled) {
     Program& p = *c.program;
     const bool has_gs = !p.l.geometry.empty();
     if (p.constants) {
-        if (p.dirty) x.UpdateSubresource(p.constants.get(), 0, nullptr, p.uniforms.data(), 0, 0);
+        if (p.dirty) {
+            x.UpdateSubresource(p.constants.get(), 0, nullptr, p.uniforms.data(), 0, 0);
+            // The first values the first programs are given, once: a uniform that never arrives shows up here.
+            static std::atomic<int> shown{0};
+            if (shown.fetch_add(1) < 12) {
+                std::string all;
+                const float* f = reinterpret_cast<const float*>(p.uniforms.data());
+                for (size_t i = 0; i < p.uniforms.size() / 4 && i < 12; ++i) all += " " + std::to_string(f[i]);
+                say("[pntgl] a program's first values:%s", all.c_str());
+            }
+        }
         ID3D11Buffer* b = p.constants.get();
         p.compute ? x.CSSetConstantBuffers(0, 1, &b) : (x.VSSetConstantBuffers(0, 1, &b), x.PSSetConstantBuffers(0, 1, &b));
         if (has_gs) x.GSSetConstantBuffers(0, 1, &b);

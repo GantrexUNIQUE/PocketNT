@@ -251,6 +251,15 @@ void APIENTRY LinkProgram(GLuint n) {
 void ready(Program* p) {
     p->uniforms.assign(p->l.uniform_bytes, 0);
     p->units.assign(16, 0);
+    // Once for each program: which uniforms it has and where, so a screen of the wrong colour can be read back.
+    static std::atomic<int> told{0};
+    if (p->l.uniform_bytes && told.fetch_add(1) < 24) {
+        std::string all;
+        for (auto& f : p->l.leaves)
+            if (f.block < 0 && f.name.compare(0, 3, "gl_") != 0) all += " " + f.name + " at " + std::to_string(f.offset / 4);
+        for (auto& s : p->l.samplers) all += " sampler " + s.name + " at unit " + std::to_string(s.location);
+        say("[pntgl] a program's uniforms:%s", all.c_str());
+    }
     p->block_binding.assign(p->l.blocks.size(), 0);
     p->block_buffers.clear(), p->block_buffers.resize(p->l.blocks.size());
     for (size_t i = 0; i < p->l.blocks.size(); ++i) p->block_binding[i] = std::clamp(p->l.blocks[i].said, 0, 35);

@@ -453,6 +453,7 @@
     <string name="help_fast_off">Use all cores for Windows again</string>
     <string name="help_log_on">Turn the log on again</string>
     <string name="help_log_off">Turn the log off (faster games)</string>
+    <string name="help_logs_off">Turn every log off (fastest games)</string>
     <string name="help_gl_log_on">Turn on the OpenGL log details (slower games)</string>
     <string name="help_gl_log_off">Turn off the OpenGL log details</string>
     <string name="help_driver">Vulkan driver: %1$s</string>

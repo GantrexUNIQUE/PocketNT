@@ -167,7 +167,6 @@ void note(const char* f, ...) {
     char line[740];
     snprintf(line, sizeof line, "%lu [pntgl] %s\r\n", (unsigned long)GetTickCount(), b);
     append(line);
-    tell_kernel(b);
 }
 
 }  // namespace gl

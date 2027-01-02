@@ -42,6 +42,14 @@ final class Help {
             FastCores.setWanted(a, !fastOn);
             Toast.makeText(a, R.string.gpu_next_start, Toast.LENGTH_LONG).show();
         });
+        if (Logging.wanted(a) || Logging.glWanted(a)) {
+            names.add(a.getString(R.string.help_logs_off));
+            does.add(() -> {
+                Logging.setWanted(a, false);
+                Logging.setGlWanted(a, false);
+                Toast.makeText(a, R.string.gpu_next_start, Toast.LENGTH_LONG).show();
+            });
+        }
         boolean logOn = Logging.wanted(a);
         names.add(a.getString(logOn ? R.string.help_log_off : R.string.help_log_on));
         does.add(() -> {

@@ -259,6 +259,7 @@
     <string name="gpu_on">Disegna di nuovo con la GPU</string>
     <string name="help_log_on">Riattiva il log</string>
     <string name="help_log_off">Disattiva il log (giochi più veloci)</string>
+    <string name="help_logs_off">Spegni tutti i log (giochi più veloci)</string>
     <string name="help_gl_log_on">Attiva i dettagli del log OpenGL (giochi più lenti)</string>
     <string name="help_gl_log_off">Disattiva i dettagli del log OpenGL</string>
     <string name="gpu_next_start">Dal prossimo avvio di Windows</string>

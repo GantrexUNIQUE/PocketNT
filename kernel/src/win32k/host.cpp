@@ -71,6 +71,8 @@
 #include "gpu.hpp"
 #include "window.hpp"
 
+namespace pn { std::string task_rows(); }
+
 namespace pn::win32k {
 
 Display& display() { return shared_state<Display>(SLOT_DISPLAY); }
@@ -1521,6 +1523,34 @@ pid_t run_program(const std::string& line, bool service) {
 
 void take_line(const std::string& line, Client* from = nullptr) {
     if (line.empty()) return;
+    if (line[0] == 'T' && line.size() == 1) {  // the task manager asks for the processes; a tray click has more
+        const std::string rows = task_rows();
+        for (size_t at = 0; at < rows.size();) {
+            size_t end = std::min(rows.size(), at + 3000);
+            if (end < rows.size()) {
+                const size_t cut = rows.rfind(';', end);
+                if (cut != std::string::npos && cut >= at) end = cut + 1;
+            }
+            std::string part = rows.substr(at, end - at);
+            if (!part.empty() && part.back() == ';') part.pop_back();
+            tell_display("tasks-list " + part);
+            at = end;
+        }
+        tell_display("tasks-list end");
+        return;
+    }
+    if (line[0] == 'K') {  // the task manager ends a process
+        const u32 pid = static_cast<u32>(std::strtoul(line.c_str() + 1, nullptr, 10));
+        if (pid) {
+            ke::Guard g;
+            for (ke::Cell* c : ke::processes())
+                if (c->pid == pid) {
+                    kill_process(c->host_pid);
+                    break;
+                }
+        }
+        return;
+    }
     if (line[0] == 'r') {
         int edge = 0;
         if (std::sscanf(line.c_str(), "r\tpntshell.exe\tedge\t%d", &edge) == 1) g_edge = edge;

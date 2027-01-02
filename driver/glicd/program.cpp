@@ -224,12 +224,14 @@ void APIENTRY LinkProgram(GLuint n) {
     const GLenum kinds[] = {GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER, GL_COMPUTE_SHADER};
     const glsl::Shader* parts[4] = {};
     glsl::Shader joined[4];
+    std::string fragment_source;
     p->linked = false, p->log.clear();
     for (int k = 0; k < 4; ++k) {
         std::vector<const ShaderObject*> all;
         for (GLuint a : p->attached) if (const ShaderObject* s = c->share->shaders[a].get(); s && s->type == kinds[k]) all.push_back(s);
         if (all.empty()) continue;
         parts[k] = &all[0]->parts;
+        if (k == 2) fragment_source = all[0]->text;
         if (all.size() == 1) continue;
         // Several of one kind are one text.
         std::string text;
@@ -240,6 +242,10 @@ void APIENTRY LinkProgram(GLuint n) {
     }
     if (p->log.empty()) p->linked = parts[3] ? link_compute(*p, *parts[3]) : link(*p, parts[0], parts[1], parts[2]);
     if (!p->linked) say("[pntgl] a program is not linked: %s", p->log.c_str()), keep(p->log + "\n" + p->l.vertex + "\n//----\n" + p->l.geometry + "\n//----\n" + p->l.fragment + p->l.compute);
+    else if (!parts[0] && parts[2]) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) say("[pntgl] a fragment shader takes the fixed vertices, and this is it:\n%s", fragment_source.c_str());
+    }
 }
 
 void ready(Program* p) {

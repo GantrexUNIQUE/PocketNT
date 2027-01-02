@@ -164,9 +164,21 @@ bool link_compute(Program& p, const glsl::Shader& s) {
     ready(&p);
     return true;
 }
+// What a program with a fragment shader only gets: OpenGL's compatibility profile has the fixed pipeline make the
+// vertices, and this is the vertex shader every driver writes for that. SFML's shaders are such programs.
+const glsl::Shader& fixed_vertex() {
+    static const glsl::Shader v = glsl::translate(glsl::Stage::Vertex, 110,
+                                                 "void main() {\n"
+                                                 "    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;\n"
+                                                 "    gl_TexCoord[0] = gl_MultiTexCoord0;\n"
+                                                 "    gl_FrontColor = gl_Color;\n"
+                                                 "}");
+    return v;
+}
+
 bool link(Program& p, const glsl::Shader* v, const glsl::Shader* g, const glsl::Shader* f) {
     static const glsl::Shader nothing = glsl::translate(glsl::Stage::Fragment, 110, "void main() { gl_FragColor = vec4(0.0); }");
-    if (!v) return p.log = "ERROR: there is no vertex shader\n", false;
+    if (!v) v = &fixed_vertex(), say("[pntgl] a program has a fragment shader only: the fixed pipeline makes the vertices");
     Device& d = *Device::get();
     p.no_gradients = false, p.apart_now = p.apart;
     p.l = glsl::link(*v, g, f ? *f : nothing, p.wanted);
